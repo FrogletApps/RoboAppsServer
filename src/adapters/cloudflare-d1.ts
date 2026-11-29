@@ -1,5 +1,37 @@
 import type { D1Database } from "@cloudflare/workers-types";
-import type { StorageAdapter, EventRecord, IncidentNoteRecord, ShareSessionRecord, ShareParticipant } from "../core/types.js";
+import {
+  MAX_PHOTOS_PER_NOTE,
+  type StorageAdapter,
+  type EventRecord,
+  type IncidentNoteRecord,
+  type NotePhotoMeta,
+  type ShareSessionRecord,
+  type ShareParticipant,
+} from "../core/types.js";
+
+function sanitizePhotoIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const clean: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.length > 64 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    clean.push(trimmed);
+    if (clean.length >= MAX_PHOTOS_PER_NOTE) break;
+  }
+  return clean;
+}
+
+function parsePhotoIds(raw: unknown): string[] {
+  if (typeof raw !== "string" || !raw.trim()) return [];
+  try {
+    return sanitizePhotoIds(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
 
 export class CloudflareD1Adapter implements StorageAdapter {
   private db: D1Database;
@@ -38,6 +70,7 @@ export class CloudflareD1Adapter implements StorageAdapter {
             deviceId TEXT NOT NULL,
             createdAt INTEGER NOT NULL,
             updatedAt INTEGER NOT NULL,
+            photoIds TEXT NOT NULL DEFAULT '[]',
             isDeleted INTEGER NOT NULL DEFAULT 0,
             version INTEGER NOT NULL
           )
@@ -61,7 +94,7 @@ export class CloudflareD1Adapter implements StorageAdapter {
         `),
       ]);
 
-      // Idempotent migration for existing databases missing notes.shareId
+      // Idempotent migrations for existing databases missing notes.shareId / notes.photoIds
       const { results: noteColumns } = await this.db
         .prepare("PRAGMA table_info(notes)")
         .all<{ name: string }>();
@@ -74,8 +107,43 @@ export class CloudflareD1Adapter implements StorageAdapter {
           }
         }
       }
+      if (!noteColumns?.some((col) => col.name === "photoIds")) {
+        try {
+          await this.db.prepare("ALTER TABLE notes ADD COLUMN photoIds TEXT NOT NULL DEFAULT '[]'").run();
+        } catch (migrationError: any) {
+          if (!String(migrationError?.message || "").toLowerCase().includes("duplicate column")) {
+            throw migrationError;
+          }
+        }
+      }
       await this.db
         .prepare("CREATE INDEX IF NOT EXISTS idx_notes_share_ver ON notes (sku, shareId, version)")
+        .run();
+
+      // Photo metadata table (blobs stored in R2)
+      await this.db
+        .prepare(`
+          CREATE TABLE IF NOT EXISTS note_photos (
+            id TEXT PRIMARY KEY,
+            noteId TEXT NOT NULL,
+            sku TEXT NOT NULL,
+            shareId TEXT NOT NULL,
+            deviceId TEXT NOT NULL,
+            mimeType TEXT NOT NULL,
+            sizeBytes INTEGER NOT NULL,
+            createdAt INTEGER NOT NULL,
+            objectKey TEXT NOT NULL
+          )
+        `)
+        .run();
+      await this.db
+        .prepare("CREATE INDEX IF NOT EXISTS idx_note_photos_note_share ON note_photos (noteId, shareId)")
+        .run();
+      await this.db
+        .prepare("CREATE INDEX IF NOT EXISTS idx_note_photos_share ON note_photos (shareId)")
+        .run();
+      await this.db
+        .prepare("CREATE INDEX IF NOT EXISTS idx_note_photos_created ON note_photos (createdAt)")
         .run();
 
       this.initialized = true;
@@ -122,6 +190,7 @@ export class CloudflareD1Adapter implements StorageAdapter {
       shareId: r.shareId ?? undefined,
       isDeleted: Boolean(r.isDeleted),
       ruleCodes: JSON.parse(r.ruleCodes),
+      photoIds: parsePhotoIds(r.photoIds),
     }));
   }
 
@@ -143,8 +212,8 @@ export class CloudflareD1Adapter implements StorageAdapter {
 
     const D1_BATCH_LIMIT = 100;
     const insertSql = `
-      INSERT INTO notes (id, sku, shareId, teamNumber, matchId, ruleCodes, severity, notes, refereeName, deviceId, createdAt, updatedAt, isDeleted, version)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO notes (id, sku, shareId, teamNumber, matchId, ruleCodes, severity, notes, refereeName, deviceId, createdAt, updatedAt, photoIds, isDeleted, version)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         sku=excluded.sku,
         shareId=COALESCE(notes.shareId, excluded.shareId),
@@ -157,6 +226,7 @@ export class CloudflareD1Adapter implements StorageAdapter {
         deviceId=excluded.deviceId,
         createdAt=excluded.createdAt,
         updatedAt=excluded.updatedAt,
+        photoIds=excluded.photoIds,
         isDeleted=excluded.isDeleted,
         version=excluded.version
       WHERE excluded.updatedAt > notes.updatedAt
@@ -169,6 +239,7 @@ export class CloudflareD1Adapter implements StorageAdapter {
 
       for (const record of chunk) {
         currentMax += 1;
+        const cleanPhotoIds = sanitizePhotoIds(record.photoIds);
         statements.push(
           this.db.prepare(insertSql).bind(
             record.id,
@@ -183,6 +254,7 @@ export class CloudflareD1Adapter implements StorageAdapter {
             record.deviceId,
             record.createdAt,
             record.updatedAt,
+            JSON.stringify(cleanPhotoIds),
             record.isDeleted ? 1 : 0,
             currentMax
           )
@@ -355,7 +427,7 @@ export class CloudflareD1Adapter implements StorageAdapter {
   async removeParticipant(
     shareId: string,
     deviceId: string
-  ): Promise<{ session: ShareSessionRecord | null; deleted: boolean }> {
+  ): Promise<{ session: ShareSessionRecord | null; deleted: boolean; deletedPhotoKeys?: string[] }> {
     const session = await this.getShareSession(shareId);
     if (!session) {
       return { session: null, deleted: false };
@@ -369,6 +441,12 @@ export class CloudflareD1Adapter implements StorageAdapter {
     const updatedParticipants = session.participants.filter((p: ShareParticipant) => p.deviceId !== deviceId);
 
     if (updatedParticipants.length === 0) {
+      const { results: photoRows } = await this.db
+        .prepare("SELECT objectKey FROM note_photos WHERE shareId = ?")
+        .bind(shareId)
+        .all<{ objectKey: string }>();
+      const deletedPhotoKeys = (photoRows || []).map((r) => r.objectKey).filter(Boolean);
+
       await this.db.batch([
         this.db.prepare("DELETE FROM share_sessions WHERE id = ?").bind(shareId),
         this.db
@@ -376,8 +454,9 @@ export class CloudflareD1Adapter implements StorageAdapter {
             "DELETE FROM notes WHERE shareId = ? OR (sku = ? AND shareId IS NULL AND NOT EXISTS (SELECT 1 FROM share_sessions WHERE sku = ? AND id != ?))"
           )
           .bind(shareId, session.sku, session.sku, shareId),
+        this.db.prepare("DELETE FROM note_photos WHERE shareId = ?").bind(shareId),
       ]);
-      return { session: null, deleted: true };
+      return { session: null, deleted: true, deletedPhotoKeys };
     }
 
     session.participants = updatedParticipants;
@@ -398,6 +477,72 @@ export class CloudflareD1Adapter implements StorageAdapter {
 
   async purgeSkuNotes(sku: string): Promise<void> {
     await this.db.prepare("DELETE FROM notes WHERE sku = ?").bind(sku).run();
+  }
+
+  async savePhotoMeta(meta: NotePhotoMeta): Promise<void> {
+    await this.db
+      .prepare(`
+        INSERT INTO note_photos (id, noteId, sku, shareId, deviceId, mimeType, sizeBytes, createdAt, objectKey)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          noteId=excluded.noteId,
+          mimeType=excluded.mimeType,
+          sizeBytes=excluded.sizeBytes,
+          createdAt=excluded.createdAt,
+          objectKey=excluded.objectKey
+        WHERE note_photos.shareId = excluded.shareId
+      `)
+      .bind(
+        meta.id,
+        meta.noteId,
+        meta.sku,
+        meta.shareId,
+        meta.deviceId,
+        meta.mimeType,
+        meta.sizeBytes,
+        meta.createdAt,
+        meta.objectKey
+      )
+      .run();
+  }
+
+  async getPhotoMeta(id: string): Promise<NotePhotoMeta | null> {
+    const row = await this.db
+      .prepare("SELECT * FROM note_photos WHERE id = ?")
+      .bind(id)
+      .first<NotePhotoMeta>();
+    return row || null;
+  }
+
+  async countNotePhotos(noteId: string, shareId: string): Promise<number> {
+    const row = await this.db
+      .prepare("SELECT COUNT(*) as cnt FROM note_photos WHERE noteId = ? AND shareId = ?")
+      .bind(noteId, shareId)
+      .first<{ cnt: number }>();
+    return Number(row?.cnt ?? 0);
+  }
+
+  async deletePhotoMeta(id: string): Promise<NotePhotoMeta | null> {
+    const existing = await this.getPhotoMeta(id);
+    if (!existing) return null;
+    await this.db.prepare("DELETE FROM note_photos WHERE id = ?").bind(id).run();
+    return existing;
+  }
+
+  async purgeExpiredPhotos(cutoffTimestampMs: number): Promise<string[]> {
+    const { results } = await this.db
+      .prepare("SELECT id, objectKey FROM note_photos WHERE createdAt < ?")
+      .bind(cutoffTimestampMs)
+      .all<{ id: string; objectKey: string }>();
+    const rows = results || [];
+    if (rows.length === 0) return [];
+
+    await this.db
+      .prepare("DELETE FROM note_photos WHERE createdAt < ?")
+      .bind(cutoffTimestampMs)
+      .run();
+
+    return rows.map((r) => r.objectKey).filter(Boolean);
   }
 }
 

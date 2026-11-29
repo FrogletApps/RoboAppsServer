@@ -1,14 +1,87 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
 import { logger } from "hono/logger";
-import type { HealthResponse, StorageAdapter, SyncPushPayload, VersionResponse } from "./types.js";
+import {
+  DEFAULT_PHOTO_RETENTION_DAYS,
+  MAX_PHOTO_SIZE_BYTES,
+  MAX_PHOTOS_PER_NOTE,
+  type HealthResponse,
+  type PhotoBlobStore,
+  type StorageAdapter,
+  type SyncPushPayload,
+  type VersionResponse,
+} from "./types.js";
 import { resolveServerName, SERVER_VERSION } from "./version.js";
+
+const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+export function resolvePhotoRetentionDays(raw?: string): number {
+  const value =
+    raw ??
+    (typeof process !== "undefined" ? process.env?.PHOTO_RETENTION_DAYS : undefined);
+  const parsed = value ? parseInt(value, 10) : NaN;
+  return Number.isFinite(parsed) && parsed >= 1 ? parsed : DEFAULT_PHOTO_RETENTION_DAYS;
+}
+
+export function detectImageMimeType(bytes: Uint8Array): "image/jpeg" | "image/webp" | "image/png" | null {
+  if (bytes.byteLength >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (
+    bytes.byteLength >= 12 &&
+    bytes[0] === 0x52 && // R
+    bytes[1] === 0x49 && // I
+    bytes[2] === 0x46 && // F
+    bytes[3] === 0x46 && // F
+    bytes[8] === 0x57 && // W
+    bytes[9] === 0x45 && // E
+    bytes[10] === 0x42 && // B
+    bytes[11] === 0x50 // P
+  ) {
+    return "image/webp";
+  }
+  if (
+    bytes.byteLength >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  return null;
+}
+
+export async function purgeExpiredPhotos(
+  storage: StorageAdapter,
+  photoStore: PhotoBlobStore | undefined,
+  retentionDays: number = DEFAULT_PHOTO_RETENTION_DAYS,
+  nowMs: number = Date.now()
+): Promise<{ purgedCount: number }> {
+  if (!storage.purgeExpiredPhotos) {
+    return { purgedCount: 0 };
+  }
+  const safeDays = Math.max(1, retentionDays);
+  const cutoffMs = nowMs - safeDays * MS_PER_DAY;
+  const expiredKeys = await storage.purgeExpiredPhotos(cutoffMs);
+  if (expiredKeys.length > 0 && photoStore) {
+    await photoStore.delete(expiredKeys);
+  }
+  return { purgedCount: expiredKeys.length };
+}
 
 export interface AppEnv {
   Bindings?: {
     DB?: any;
+    PHOTOS_BUCKET?: any;
     ENVIRONMENT?: string;
     SERVER_NAME?: string;
+    PHOTO_RETENTION_DAYS?: string;
     VEX_EVENTS_TOKEN?: string;
     VEX_API_KEY?: string;
     ALLOWED_ORIGINS?: string;
@@ -16,6 +89,7 @@ export interface AppEnv {
   };
   Variables: {
     storage: StorageAdapter;
+    photoStore?: PhotoBlobStore;
   };
 }
 
@@ -64,7 +138,7 @@ export function isAllowedOrigin(origin: string, envOrigins?: string): boolean {
   return false;
 }
 
-export function createSyncApp(storageProvider: StorageAdapter) {
+export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvider?: PhotoBlobStore) {
   const app = new Hono<AppEnv>();
 
   // In-memory cache for vexevents proxy
@@ -117,9 +191,12 @@ export function createSyncApp(storageProvider: StorageAdapter) {
     return corsHandler(c, next);
   });
 
-  // Attach storage adapter to request context
+  // Attach storage adapter & optional photo blob store to request context
   app.use("*", async (c, next) => {
     c.set("storage", storageProvider);
+    if (photoStoreProvider) {
+      c.set("photoStore", photoStoreProvider);
+    }
     await next();
   });
 
@@ -600,8 +677,16 @@ export function createSyncApp(storageProvider: StorageAdapter) {
     }
 
     const storage = c.get("storage");
+    const photoStore = c.get("photoStore");
     try {
       const result = await storage.removeParticipant(body.shareId, body.deviceId);
+      if (result.deleted && result.deletedPhotoKeys?.length && photoStore) {
+        try {
+          await photoStore.delete(result.deletedPhotoKeys);
+        } catch (photoErr) {
+          console.error("Failed to purge share photos from blob store:", photoErr);
+        }
+      }
       return c.json({
         success: true,
         deleted: result.deleted,
@@ -657,6 +742,231 @@ export function createSyncApp(storageProvider: StorageAdapter) {
     } catch (e: any) {
       return c.json({ error: e?.message || "Failed to remove participant" }, 500);
     }
+  });
+
+  // --- Incident Photo Endpoints (Authenticated to Active Share Session) ---
+
+  // Upload a compressed incident photo (max 250 KB, up to 20 photos per note)
+  app.post("/api/photos/upload", async (c) => {
+    const storage = c.get("storage");
+    const photoStore = c.get("photoStore");
+    if (!photoStore || !storage.savePhotoMeta || !storage.getPhotoMeta || !storage.countNotePhotos) {
+      return c.json({ error: "Photo storage is not configured on this server" }, 503);
+    }
+
+    const id = c.req.query("id")?.trim();
+    const noteId = c.req.query("noteId")?.trim();
+    const sku = c.req.query("sku")?.trim();
+    const shareId = c.req.query("shareId")?.trim();
+    const deviceId = c.req.query("deviceId")?.trim();
+
+    if (!id || !noteId || !sku) {
+      return c.json({ error: "Missing required query parameters: id, noteId, sku" }, 400);
+    }
+    if (!SAFE_ID_REGEX.test(id) || !SAFE_ID_REGEX.test(noteId)) {
+      return c.json({ error: "Invalid photo or note identifier" }, 400);
+    }
+
+    const auth = await authorizeShareSync(storage, sku, shareId, deviceId);
+    if (!auth.ok) {
+      return c.json({ error: auth.error }, auth.status);
+    }
+
+    const contentLengthHeader = c.req.header("content-length");
+    if (contentLengthHeader) {
+      const parsedLen = parseInt(contentLengthHeader, 10);
+      if (Number.isFinite(parsedLen) && parsedLen > MAX_PHOTO_SIZE_BYTES * 2) {
+        return c.json({ error: "Photo exceeds maximum allowed size", maxBytes: MAX_PHOTO_SIZE_BYTES }, 413);
+      }
+    }
+
+    // Check cross-session ownership and per-note quota
+    const existing = await storage.getPhotoMeta(id);
+    if (existing && existing.shareId !== auth.shareId) {
+      return c.json({ error: "Photo belongs to another share session" }, 403);
+    }
+    if (!existing) {
+      const currentCount = await storage.countNotePhotos(noteId, auth.shareId);
+      if (currentCount >= MAX_PHOTOS_PER_NOTE) {
+        return c.json(
+          {
+            error: "MAX_PHOTOS_PER_NOTE_EXCEEDED",
+            message: `A note may have at most ${MAX_PHOTOS_PER_NOTE} photos`,
+            maxPhotos: MAX_PHOTOS_PER_NOTE,
+          },
+          400
+        );
+      }
+    }
+
+    let bytes: Uint8Array;
+    const contentTypeHeader = (c.req.header("content-type") || "").toLowerCase();
+    try {
+      if (contentTypeHeader.includes("multipart/form-data")) {
+        const formData = await c.req.formData();
+        const file = formData.get("file");
+        if (!file || typeof file === "string") {
+          return c.json({ error: "Missing photo file payload" }, 400);
+        }
+        bytes = new Uint8Array(await file.arrayBuffer());
+      } else {
+        bytes = new Uint8Array(await c.req.arrayBuffer());
+      }
+    } catch {
+      return c.json({ error: "Failed to read photo payload" }, 400);
+    }
+
+    if (bytes.byteLength === 0) {
+      return c.json({ error: "Empty photo payload" }, 400);
+    }
+    if (bytes.byteLength > MAX_PHOTO_SIZE_BYTES) {
+      return c.json(
+        { error: "Photo exceeds maximum allowed size", maxBytes: MAX_PHOTO_SIZE_BYTES },
+        413
+      );
+    }
+
+    const detectedMime = detectImageMimeType(bytes);
+    if (!detectedMime) {
+      return c.json({ error: "Unsupported image format (JPEG, WebP, or PNG required)" }, 400);
+    }
+
+    const ext = detectedMime === "image/webp" ? "webp" : detectedMime === "image/png" ? "png" : "jpg";
+    const objectKey = `photos/${auth.shareId}/${id}.${ext}`;
+    const createdAt = existing?.createdAt ?? Date.now();
+
+    try {
+      await photoStore.put(objectKey, bytes, detectedMime);
+      await storage.savePhotoMeta({
+        id,
+        noteId,
+        sku,
+        shareId: auth.shareId,
+        deviceId: auth.deviceId,
+        mimeType: detectedMime,
+        sizeBytes: bytes.byteLength,
+        createdAt,
+        objectKey,
+      });
+    } catch (err: any) {
+      console.error("Failed to save incident photo:", err);
+      return c.json({ error: "Failed to store photo" }, 500);
+    }
+
+    return c.json({
+      success: true,
+      id,
+      noteId,
+      mimeType: detectedMime,
+      sizeBytes: bytes.byteLength,
+      createdAt,
+    });
+  });
+
+  // Download an incident photo (authorized to active share session members only)
+  app.get("/api/photos/:id", async (c) => {
+    const storage = c.get("storage");
+    const photoStore = c.get("photoStore");
+    if (!photoStore || !storage.getPhotoMeta) {
+      return c.json({ error: "Photo storage is not configured on this server" }, 503);
+    }
+
+    const id = c.req.param("id")?.trim();
+    const sku = c.req.query("sku")?.trim();
+    const shareId = c.req.query("shareId")?.trim();
+    const deviceId = c.req.query("deviceId")?.trim();
+
+    if (!id || !SAFE_ID_REGEX.test(id) || !sku) {
+      return c.json({ error: "Missing or invalid photo id or sku" }, 400);
+    }
+
+    const auth = await authorizeShareSync(storage, sku, shareId, deviceId);
+    if (!auth.ok) {
+      return c.json({ error: auth.error }, auth.status);
+    }
+
+    const meta = await storage.getPhotoMeta(id);
+    if (!meta) {
+      return c.json({ error: "Photo not found or expired", expired: true }, 404);
+    }
+    if (
+      meta.shareId !== auth.shareId ||
+      meta.sku.trim().toUpperCase() !== sku.trim().toUpperCase()
+    ) {
+      return c.json({ error: "Photo does not belong to this share session" }, 403);
+    }
+
+    const retentionDays = resolvePhotoRetentionDays(c.env?.PHOTO_RETENTION_DAYS);
+    const cutoffMs = Date.now() - retentionDays * MS_PER_DAY;
+    if (meta.createdAt < cutoffMs) {
+      try {
+        await photoStore.delete([meta.objectKey]);
+        if (storage.deletePhotoMeta) {
+          await storage.deletePhotoMeta(id);
+        }
+      } catch (_) {}
+      return c.json({ error: "Photo has expired", expired: true }, 410);
+    }
+
+    const blob = await photoStore.get(meta.objectKey);
+    if (!blob) {
+      try {
+        if (storage.deletePhotoMeta) {
+          await storage.deletePhotoMeta(id);
+        }
+      } catch (_) {}
+      return c.json({ error: "Photo has expired", expired: true }, 410);
+    }
+
+    const bodyCopy = new Uint8Array(blob.data.byteLength);
+    bodyCopy.set(blob.data);
+    return new Response(bodyCopy, {
+      status: 200,
+      headers: {
+        "Content-Type": blob.contentType || meta.mimeType || "image/jpeg",
+        "Cache-Control": "private, max-age=86400",
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
+  });
+
+  // Delete an incident photo from the server
+  app.delete("/api/photos/:id", async (c) => {
+    const storage = c.get("storage");
+    const photoStore = c.get("photoStore");
+    if (!photoStore || !storage.getPhotoMeta || !storage.deletePhotoMeta) {
+      return c.json({ error: "Photo storage is not configured on this server" }, 503);
+    }
+
+    const id = c.req.param("id")?.trim();
+    const sku = c.req.query("sku")?.trim();
+    const shareId = c.req.query("shareId")?.trim();
+    const deviceId = c.req.query("deviceId")?.trim();
+
+    if (!id || !SAFE_ID_REGEX.test(id) || !sku) {
+      return c.json({ error: "Missing or invalid photo id or sku" }, 400);
+    }
+
+    const auth = await authorizeShareSync(storage, sku, shareId, deviceId);
+    if (!auth.ok) {
+      return c.json({ error: auth.error }, auth.status);
+    }
+
+    const meta = await storage.getPhotoMeta(id);
+    if (!meta) {
+      return c.json({ success: true, deleted: false });
+    }
+    if (
+      meta.shareId !== auth.shareId ||
+      meta.sku.trim().toUpperCase() !== sku.trim().toUpperCase()
+    ) {
+      return c.json({ error: "Photo does not belong to this share session" }, 403);
+    }
+
+    await photoStore.delete([meta.objectKey]);
+    await storage.deletePhotoMeta(id);
+
+    return c.json({ success: true, deleted: true });
   });
 
   return app;

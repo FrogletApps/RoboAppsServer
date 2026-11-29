@@ -13,11 +13,19 @@ routes = [
 [vars]
 ENVIRONMENT = "test"
 SERVER_NAME = "RoboApps Server (Test)"
+PHOTO_RETENTION_DAYS = "60"
 
 [[d1_databases]]
 binding = "DB"
 database_name = "roboref-test-db"
 database_id = "8bcc2138-47d7-4b1b-9f57-e668abe27b42"
+
+[[r2_buckets]]
+binding = "PHOTOS_BUCKET"
+bucket_name = "roboref-images-test"
+
+[triggers]
+crons = ["0 3 * * *"]
 
 # Observability & Logging
 [observability]
@@ -41,11 +49,19 @@ routes = [
 [env.test.vars]
 ENVIRONMENT = "test"
 SERVER_NAME = "RoboApps Server (Test)"
+PHOTO_RETENTION_DAYS = "60"
 
 [[env.test.d1_databases]]
 binding = "DB"
 database_name = "roboref-test-db"
 database_id = "8bcc2138-47d7-4b1b-9f57-e668abe27b42"
+
+[[env.test.r2_buckets]]
+binding = "PHOTOS_BUCKET"
+bucket_name = "roboref-images-test"
+
+[env.test.triggers]
+crons = ["0 3 * * *"]
 
 # ----------------------------------------------------------------------
 # Live / Production Environment
@@ -62,8 +78,16 @@ routes = [
 [env.live.vars]
 ENVIRONMENT = "live"
 SERVER_NAME = "RoboApps Server"
+PHOTO_RETENTION_DAYS = "60"
 
 [[env.live.d1_databases]]
 binding = "DB"
 database_name = "roboref-db"
 database_id = "4cc2e2c6-eec4-4f55-bc95-481ca4d3c59e"
+
+[[env.live.r2_buckets]]
+binding = "PHOTOS_BUCKET"
+bucket_name = "roboref-images"
+
+[env.live.triggers]
+crons = ["0 3 * * *"]

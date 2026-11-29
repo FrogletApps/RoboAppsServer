@@ -1,7 +1,40 @@
 import { DatabaseSync } from "node:sqlite";
-import type { StorageAdapter, EventRecord, IncidentNoteRecord, ShareSessionRecord, ShareParticipant } from "../core/types.js";
+import {
+  MAX_PHOTOS_PER_NOTE,
+  type StorageAdapter,
+  type PhotoBlobStore,
+  type EventRecord,
+  type IncidentNoteRecord,
+  type NotePhotoMeta,
+  type ShareSessionRecord,
+  type ShareParticipant,
+} from "../core/types.js";
 
-export class LocalSqliteAdapter implements StorageAdapter {
+function sanitizePhotoIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const clean: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.length > 64 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    clean.push(trimmed);
+    if (clean.length >= MAX_PHOTOS_PER_NOTE) break;
+  }
+  return clean;
+}
+
+function parsePhotoIds(raw: unknown): string[] {
+  if (typeof raw !== "string" || !raw.trim()) return [];
+  try {
+    return sanitizePhotoIds(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
+export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
   private db: DatabaseSync;
 
   constructor(dbPath: string = "roboref.sqlite") {
@@ -34,6 +67,7 @@ export class LocalSqliteAdapter implements StorageAdapter {
         deviceId TEXT NOT NULL,
         createdAt INTEGER NOT NULL,
         updatedAt INTEGER NOT NULL,
+        photoIds TEXT NOT NULL DEFAULT '[]',
         isDeleted INTEGER NOT NULL DEFAULT 0,
         version INTEGER NOT NULL
       );
@@ -51,12 +85,37 @@ export class LocalSqliteAdapter implements StorageAdapter {
       );
 
       CREATE INDEX IF NOT EXISTS idx_share_sessions_sku ON share_sessions (sku);
+
+      CREATE TABLE IF NOT EXISTS note_photos (
+        id TEXT PRIMARY KEY,
+        noteId TEXT NOT NULL,
+        sku TEXT NOT NULL,
+        shareId TEXT NOT NULL,
+        deviceId TEXT NOT NULL,
+        mimeType TEXT NOT NULL,
+        sizeBytes INTEGER NOT NULL,
+        createdAt INTEGER NOT NULL,
+        objectKey TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_note_photos_note_share ON note_photos (noteId, shareId);
+      CREATE INDEX IF NOT EXISTS idx_note_photos_share ON note_photos (shareId);
+      CREATE INDEX IF NOT EXISTS idx_note_photos_created ON note_photos (createdAt);
+
+      CREATE TABLE IF NOT EXISTS note_photo_blobs (
+        objectKey TEXT PRIMARY KEY,
+        mimeType TEXT NOT NULL,
+        data BLOB NOT NULL
+      );
     `);
 
-    // Idempotent migration for existing databases missing notes.shareId
+    // Idempotent migrations for existing databases missing notes.shareId / notes.photoIds
     const noteColumns = this.db.prepare("PRAGMA table_info(notes)").all() as { name: string }[];
     if (!noteColumns.some((col) => col.name === "shareId")) {
       this.db.exec("ALTER TABLE notes ADD COLUMN shareId TEXT;");
+    }
+    if (!noteColumns.some((col) => col.name === "photoIds")) {
+      this.db.exec("ALTER TABLE notes ADD COLUMN photoIds TEXT NOT NULL DEFAULT '[]';");
     }
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_notes_share_ver ON notes (sku, shareId, version);");
   }
@@ -95,6 +154,7 @@ export class LocalSqliteAdapter implements StorageAdapter {
       shareId: r.shareId ?? undefined,
       isDeleted: Boolean(r.isDeleted),
       ruleCodes: JSON.parse(r.ruleCodes),
+      photoIds: parsePhotoIds(r.photoIds),
     }));
   }
 
@@ -109,8 +169,8 @@ export class LocalSqliteAdapter implements StorageAdapter {
     let currentMax = maxVerRow?.maxVer ?? 0;
 
     const upsertStmt = this.db.prepare(`
-      INSERT INTO notes (id, sku, shareId, teamNumber, matchId, ruleCodes, severity, notes, refereeName, deviceId, createdAt, updatedAt, isDeleted, version)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO notes (id, sku, shareId, teamNumber, matchId, ruleCodes, severity, notes, refereeName, deviceId, createdAt, updatedAt, photoIds, isDeleted, version)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         sku=excluded.sku,
         shareId=COALESCE(notes.shareId, excluded.shareId),
@@ -123,6 +183,7 @@ export class LocalSqliteAdapter implements StorageAdapter {
         deviceId=excluded.deviceId,
         createdAt=excluded.createdAt,
         updatedAt=excluded.updatedAt,
+        photoIds=excluded.photoIds,
         isDeleted=excluded.isDeleted,
         version=excluded.version
       WHERE excluded.updatedAt > notes.updatedAt
@@ -133,6 +194,7 @@ export class LocalSqliteAdapter implements StorageAdapter {
     try {
       for (const record of changes) {
         currentMax += 1;
+        const cleanPhotoIds = sanitizePhotoIds(record.photoIds);
         upsertStmt.run(
           record.id,
           sku || record.sku,
@@ -146,6 +208,7 @@ export class LocalSqliteAdapter implements StorageAdapter {
           record.deviceId,
           record.createdAt,
           record.updatedAt,
+          JSON.stringify(cleanPhotoIds),
           record.isDeleted ? 1 : 0,
           currentMax
         );
@@ -310,7 +373,7 @@ export class LocalSqliteAdapter implements StorageAdapter {
   async removeParticipant(
     shareId: string,
     deviceId: string
-  ): Promise<{ session: ShareSessionRecord | null; deleted: boolean }> {
+  ): Promise<{ session: ShareSessionRecord | null; deleted: boolean; deletedPhotoKeys?: string[] }> {
     const session = await this.getShareSession(shareId);
     if (!session) {
       return { session: null, deleted: false };
@@ -324,7 +387,12 @@ export class LocalSqliteAdapter implements StorageAdapter {
     const updatedParticipants = session.participants.filter((p: ShareParticipant) => p.deviceId !== deviceId);
 
     if (updatedParticipants.length === 0) {
-      // Last participant (or admin when alone) left -> delete share session and purge only its notes
+      const photoRows = this.db
+        .prepare("SELECT objectKey FROM note_photos WHERE shareId = ?")
+        .all(shareId) as { objectKey: string }[];
+      const deletedPhotoKeys = photoRows.map((r) => r.objectKey).filter(Boolean);
+
+      // Last participant (or admin when alone) left -> delete share session and purge only its notes & photos
       this.db.exec("BEGIN;");
       try {
         this.db.prepare("DELETE FROM share_sessions WHERE id = ?").run(shareId);
@@ -333,12 +401,16 @@ export class LocalSqliteAdapter implements StorageAdapter {
             "DELETE FROM notes WHERE shareId = ? OR (sku = ? AND shareId IS NULL AND NOT EXISTS (SELECT 1 FROM share_sessions WHERE sku = ? AND id != ?))"
           )
           .run(shareId, session.sku, session.sku, shareId);
+        this.db.prepare("DELETE FROM note_photos WHERE shareId = ?").run(shareId);
+        for (const key of deletedPhotoKeys) {
+          this.db.prepare("DELETE FROM note_photo_blobs WHERE objectKey = ?").run(key);
+        }
         this.db.exec("COMMIT;");
       } catch (err) {
         this.db.exec("ROLLBACK;");
         throw err;
       }
-      return { session: null, deleted: true };
+      return { session: null, deleted: true, deletedPhotoKeys };
     }
 
     session.participants = updatedParticipants;
@@ -356,5 +428,105 @@ export class LocalSqliteAdapter implements StorageAdapter {
 
   async purgeSkuNotes(sku: string): Promise<void> {
     this.db.prepare("DELETE FROM notes WHERE sku = ?").run(sku);
+  }
+
+  async savePhotoMeta(meta: NotePhotoMeta): Promise<void> {
+    this.db
+      .prepare(`
+        INSERT INTO note_photos (id, noteId, sku, shareId, deviceId, mimeType, sizeBytes, createdAt, objectKey)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          noteId=excluded.noteId,
+          mimeType=excluded.mimeType,
+          sizeBytes=excluded.sizeBytes,
+          createdAt=excluded.createdAt,
+          objectKey=excluded.objectKey
+        WHERE note_photos.shareId = excluded.shareId
+      `)
+      .run(
+        meta.id,
+        meta.noteId,
+        meta.sku,
+        meta.shareId,
+        meta.deviceId,
+        meta.mimeType,
+        meta.sizeBytes,
+        meta.createdAt,
+        meta.objectKey
+      );
+  }
+
+  async getPhotoMeta(id: string): Promise<NotePhotoMeta | null> {
+    const row = this.db
+      .prepare("SELECT * FROM note_photos WHERE id = ?")
+      .get(id) as NotePhotoMeta | undefined;
+    return row || null;
+  }
+
+  async countNotePhotos(noteId: string, shareId: string): Promise<number> {
+    const row = this.db
+      .prepare("SELECT COUNT(*) as cnt FROM note_photos WHERE noteId = ? AND shareId = ?")
+      .get(noteId, shareId) as { cnt: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  async deletePhotoMeta(id: string): Promise<NotePhotoMeta | null> {
+    const existing = await this.getPhotoMeta(id);
+    if (!existing) return null;
+    this.db.prepare("DELETE FROM note_photos WHERE id = ?").run(id);
+    return existing;
+  }
+
+  async purgeExpiredPhotos(cutoffTimestampMs: number): Promise<string[]> {
+    const rows = this.db
+      .prepare("SELECT objectKey FROM note_photos WHERE createdAt < ?")
+      .all(cutoffTimestampMs) as { objectKey: string }[];
+    if (rows.length === 0) return [];
+
+    const keys = rows.map((r) => r.objectKey).filter(Boolean);
+    this.db.exec("BEGIN;");
+    try {
+      this.db.prepare("DELETE FROM note_photos WHERE createdAt < ?").run(cutoffTimestampMs);
+      for (const key of keys) {
+        this.db.prepare("DELETE FROM note_photo_blobs WHERE objectKey = ?").run(key);
+      }
+      this.db.exec("COMMIT;");
+    } catch (err) {
+      this.db.exec("ROLLBACK;");
+      throw err;
+    }
+    return keys;
+  }
+
+  // PhotoBlobStore implementation backed by local SQLite (for Raspberry Pi / LAN server)
+  async put(key: string, data: Uint8Array, contentType: string): Promise<void> {
+    this.db
+      .prepare(`
+        INSERT INTO note_photo_blobs (objectKey, mimeType, data)
+        VALUES (?, ?, ?)
+        ON CONFLICT(objectKey) DO UPDATE SET
+          mimeType=excluded.mimeType,
+          data=excluded.data
+      `)
+      .run(key, contentType, data);
+  }
+
+  async get(key: string): Promise<{ data: Uint8Array; contentType: string } | null> {
+    const row = this.db
+      .prepare("SELECT mimeType, data FROM note_photo_blobs WHERE objectKey = ?")
+      .get(key) as { mimeType: string; data: Uint8Array } | undefined;
+    if (!row || !row.data) return null;
+    return {
+      data: new Uint8Array(row.data),
+      contentType: row.mimeType || "image/jpeg",
+    };
+  }
+
+  async delete(keys: string[]): Promise<void> {
+    if (!keys.length) return;
+    const stmt = this.db.prepare("DELETE FROM note_photo_blobs WHERE objectKey = ?");
+    for (const key of keys) {
+      stmt.run(key);
+    }
   }
 }

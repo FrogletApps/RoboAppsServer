@@ -42,6 +42,10 @@ export interface MatchRecord {
   blueScore?: number;
 }
 
+export const MAX_PHOTO_SIZE_BYTES = 250 * 1024; // 250 KB per compressed photo
+export const MAX_PHOTOS_PER_NOTE = 20;
+export const DEFAULT_PHOTO_RETENTION_DAYS = 60;
+
 export interface IncidentNoteRecord {
   id: string; // UUID v4
   sku: string;
@@ -55,8 +59,27 @@ export interface IncidentNoteRecord {
   deviceId: string;
   createdAt: number; // UTC timestamp ms
   updatedAt: number; // UTC timestamp ms
+  photoIds?: string[];
   isDeleted: boolean;
   version: number;
+}
+
+export interface NotePhotoMeta {
+  id: string;
+  noteId: string;
+  sku: string;
+  shareId: string;
+  deviceId: string;
+  mimeType: string;
+  sizeBytes: number;
+  createdAt: number;
+  objectKey: string;
+}
+
+export interface PhotoBlobStore {
+  put(key: string, data: Uint8Array, contentType: string): Promise<void>;
+  get(key: string): Promise<{ data: Uint8Array; contentType: string } | null>;
+  delete(keys: string[]): Promise<void>;
 }
 
 export interface SyncPushPayload {
@@ -115,8 +138,13 @@ export interface StorageAdapter {
   removeParticipant(
     shareId: string,
     deviceId: string
-  ): Promise<{ session: ShareSessionRecord | null; deleted: boolean }>;
+  ): Promise<{ session: ShareSessionRecord | null; deleted: boolean; deletedPhotoKeys?: string[] }>;
   deleteShareSession(shareId: string): Promise<void>;
   purgeSkuNotes(sku: string): Promise<void>;
+  savePhotoMeta?(meta: NotePhotoMeta): Promise<void>;
+  getPhotoMeta?(id: string): Promise<NotePhotoMeta | null>;
+  countNotePhotos?(noteId: string, shareId: string): Promise<number>;
+  deletePhotoMeta?(id: string): Promise<NotePhotoMeta | null>;
+  purgeExpiredPhotos?(cutoffTimestampMs: number): Promise<string[]>;
 }
 
