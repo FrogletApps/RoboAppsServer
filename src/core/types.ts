@@ -45,6 +45,7 @@ export interface MatchRecord {
 export interface IncidentNoteRecord {
   id: string; // UUID v4
   sku: string;
+  shareId?: string;
   teamNumber: string;
   matchId?: string;
   ruleCodes: string[]; // e.g. ["G12", "S1", "SG6"]
@@ -61,6 +62,7 @@ export interface IncidentNoteRecord {
 export interface SyncPushPayload {
   sku: string;
   deviceId: string;
+  shareId?: string;
   changes: IncidentNoteRecord[];
 }
 
@@ -89,7 +91,6 @@ export interface ShareSessionRecord {
 }
 
 export interface ShareSessionSummary {
-  id: string;
   sku: string;
   adminRefereeName: string;
   participantCount: number;
@@ -100,8 +101,8 @@ export interface StorageAdapter {
   init(): Promise<void>;
   getEvent(sku: string): Promise<EventRecord | null>;
   saveEvent(event: EventRecord): Promise<void>;
-  getNotesSince(sku: string, sinceVersion: number): Promise<IncidentNoteRecord[]>;
-  applyNoteChanges(sku: string, changes: IncidentNoteRecord[]): Promise<{ latestVersion: number }>;
+  getNotesSince(sku: string, sinceVersion: number, shareId?: string): Promise<IncidentNoteRecord[]>;
+  applyNoteChanges(sku: string, changes: IncidentNoteRecord[], shareId?: string): Promise<{ latestVersion: number }>;
   createShareSession(session: ShareSessionRecord): Promise<ShareSessionRecord>;
   getShareSession(id: string): Promise<ShareSessionRecord | null>;
   getActiveSharesForSku(sku: string): Promise<ShareSessionRecord[]>;

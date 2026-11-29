@@ -24,6 +24,7 @@ export class LocalSqliteAdapter implements StorageAdapter {
       CREATE TABLE IF NOT EXISTS notes (
         id TEXT PRIMARY KEY,
         sku TEXT NOT NULL,
+        shareId TEXT,
         teamNumber TEXT NOT NULL,
         matchId TEXT,
         ruleCodes TEXT NOT NULL,
@@ -51,6 +52,13 @@ export class LocalSqliteAdapter implements StorageAdapter {
 
       CREATE INDEX IF NOT EXISTS idx_share_sessions_sku ON share_sessions (sku);
     `);
+
+    // Idempotent migration for existing databases missing notes.shareId
+    const noteColumns = this.db.prepare("PRAGMA table_info(notes)").all() as { name: string }[];
+    if (!noteColumns.some((col) => col.name === "shareId")) {
+      this.db.exec("ALTER TABLE notes ADD COLUMN shareId TEXT;");
+    }
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_notes_share_ver ON notes (sku, shareId, version);");
   }
 
   async getEvent(sku: string): Promise<EventRecord | null> {
@@ -73,27 +81,39 @@ export class LocalSqliteAdapter implements StorageAdapter {
     stmt.run(event.sku, event.name, event.program, event.season, event.startDate, event.endDate, event.updatedAt);
   }
 
-  async getNotesSince(sku: string, sinceVersion: number): Promise<IncidentNoteRecord[]> {
-    const rows = this.db.prepare(
-      "SELECT * FROM notes WHERE sku = ? AND version > ? ORDER BY version ASC"
-    ).all(sku, sinceVersion) as any[];
+  async getNotesSince(sku: string, sinceVersion: number, shareId?: string): Promise<IncidentNoteRecord[]> {
+    const rows = shareId
+      ? (this.db
+          .prepare("SELECT * FROM notes WHERE sku = ? AND shareId = ? AND version > ? ORDER BY version ASC")
+          .all(sku, shareId, sinceVersion) as any[])
+      : (this.db
+          .prepare("SELECT * FROM notes WHERE sku = ? AND version > ? ORDER BY version ASC")
+          .all(sku, sinceVersion) as any[]);
 
     return rows.map((r) => ({
       ...r,
+      shareId: r.shareId ?? undefined,
       isDeleted: Boolean(r.isDeleted),
       ruleCodes: JSON.parse(r.ruleCodes),
     }));
   }
 
-  async applyNoteChanges(sku: string, changes: IncidentNoteRecord[]): Promise<{ latestVersion: number }> {
-    const maxVerRow = this.db.prepare("SELECT MAX(version) as maxVer FROM notes WHERE sku = ?").get(sku) as { maxVer: number | null };
+  async applyNoteChanges(sku: string, changes: IncidentNoteRecord[], shareId?: string): Promise<{ latestVersion: number }> {
+    const maxVerRow = shareId
+      ? (this.db
+          .prepare("SELECT MAX(version) as maxVer FROM notes WHERE sku = ? AND shareId = ?")
+          .get(sku, shareId) as { maxVer: number | null })
+      : (this.db
+          .prepare("SELECT MAX(version) as maxVer FROM notes WHERE sku = ?")
+          .get(sku) as { maxVer: number | null });
     let currentMax = maxVerRow?.maxVer ?? 0;
 
     const upsertStmt = this.db.prepare(`
-      INSERT INTO notes (id, sku, teamNumber, matchId, ruleCodes, severity, notes, refereeName, deviceId, createdAt, updatedAt, isDeleted, version)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO notes (id, sku, shareId, teamNumber, matchId, ruleCodes, severity, notes, refereeName, deviceId, createdAt, updatedAt, isDeleted, version)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         sku=excluded.sku,
+        shareId=COALESCE(notes.shareId, excluded.shareId),
         teamNumber=excluded.teamNumber,
         matchId=excluded.matchId,
         ruleCodes=excluded.ruleCodes,
@@ -106,6 +126,7 @@ export class LocalSqliteAdapter implements StorageAdapter {
         isDeleted=excluded.isDeleted,
         version=excluded.version
       WHERE excluded.updatedAt > notes.updatedAt
+        AND (notes.shareId IS NULL OR excluded.shareId IS NULL OR notes.shareId = excluded.shareId)
     `);
 
     this.db.exec("BEGIN;");
@@ -114,7 +135,8 @@ export class LocalSqliteAdapter implements StorageAdapter {
         currentMax += 1;
         upsertStmt.run(
           record.id,
-          record.sku,
+          sku || record.sku,
+          shareId ?? record.shareId ?? null,
           record.teamNumber,
           record.matchId ?? null,
           JSON.stringify(record.ruleCodes || []),
@@ -302,11 +324,15 @@ export class LocalSqliteAdapter implements StorageAdapter {
     const updatedParticipants = session.participants.filter((p: ShareParticipant) => p.deviceId !== deviceId);
 
     if (updatedParticipants.length === 0) {
-      // Last participant (or admin when alone) left -> delete share session and purge notes
+      // Last participant (or admin when alone) left -> delete share session and purge only its notes
       this.db.exec("BEGIN;");
       try {
         this.db.prepare("DELETE FROM share_sessions WHERE id = ?").run(shareId);
-        this.db.prepare("DELETE FROM notes WHERE sku = ?").run(session.sku);
+        this.db
+          .prepare(
+            "DELETE FROM notes WHERE shareId = ? OR (sku = ? AND shareId IS NULL AND NOT EXISTS (SELECT 1 FROM share_sessions WHERE sku = ? AND id != ?))"
+          )
+          .run(shareId, session.sku, session.sku, shareId);
         this.db.exec("COMMIT;");
       } catch (err) {
         this.db.exec("ROLLBACK;");

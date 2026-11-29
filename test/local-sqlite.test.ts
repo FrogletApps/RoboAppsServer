@@ -217,4 +217,135 @@ describe("LocalSqliteAdapter", () => {
     const session2 = await adapter.getShareSession("share-wildcard-2");
     assert.strictEqual(session2?.adminRefereeName, "Ref Other");
   });
+
+  it("should isolate notes by shareId, block cross-session overwrites, and only purge the closed session's notes", async () => {
+    const adapter = new LocalSqliteAdapter(":memory:");
+    await adapter.init();
+
+    const sku = "RE-VRC-23-1234";
+    await adapter.createShareSession({
+      id: "SHR_A1",
+      sku,
+      adminDeviceId: "dev-alice",
+      adminRefereeName: "Alice",
+      createdAt: 1000,
+      updatedAt: 1000,
+      participants: [{ deviceId: "dev-alice", refereeName: "Alice", role: "admin", joinedAt: 1000 }],
+    });
+    await adapter.createShareSession({
+      id: "SHR_B2",
+      sku,
+      adminDeviceId: "dev-bob",
+      adminRefereeName: "Bob",
+      createdAt: 1000,
+      updatedAt: 1000,
+      participants: [{ deviceId: "dev-bob", refereeName: "Bob", role: "admin", joinedAt: 1000 }],
+    });
+
+    await adapter.applyNoteChanges(
+      sku,
+      [
+        {
+          id: "shared-uuid-1",
+          sku,
+          teamNumber: "1114A",
+          ruleCodes: ["<G1>"],
+          severity: "major",
+          notes: "Alice note",
+          refereeName: "Alice",
+          deviceId: "dev-alice",
+          createdAt: 1000,
+          updatedAt: 1000,
+          isDeleted: false,
+          version: 0,
+        },
+      ],
+      "SHR_A1"
+    );
+
+    // Bob pushes a note into SHR_B2 AND tries to overwrite Alice's note ID
+    await adapter.applyNoteChanges(
+      sku,
+      [
+        {
+          id: "bob-note-1",
+          sku,
+          teamNumber: "2056A",
+          ruleCodes: ["<G2>"],
+          severity: "minor",
+          notes: "Bob note",
+          refereeName: "Bob",
+          deviceId: "dev-bob",
+          createdAt: 1100,
+          updatedAt: 1100,
+          isDeleted: false,
+          version: 0,
+        },
+        {
+          id: "shared-uuid-1",
+          sku,
+          teamNumber: "1114A",
+          ruleCodes: ["<G1>"],
+          severity: "minor",
+          notes: "Bob attempted overwrite",
+          refereeName: "Bob",
+          deviceId: "dev-bob",
+          createdAt: 1000,
+          updatedAt: 9999,
+          isDeleted: false,
+          version: 0,
+        },
+      ],
+      "SHR_B2"
+    );
+
+    const aliceNotes = await adapter.getNotesSince(sku, 0, "SHR_A1");
+    assert.strictEqual(aliceNotes.length, 1);
+    assert.strictEqual(aliceNotes[0].notes, "Alice note");
+
+    const bobNotes = await adapter.getNotesSince(sku, 0, "SHR_B2");
+    assert.strictEqual(bobNotes.length, 1);
+    assert.strictEqual(bobNotes[0].id, "bob-note-1");
+
+    // Bob closes SHR_B2 -> only SHR_B2 notes are purged, Alice's notes in SHR_A1 remain intact
+    const leaveBob = await adapter.removeParticipant("SHR_B2", "dev-bob");
+    assert.strictEqual(leaveBob.deleted, true);
+
+    const aliceNotesAfter = await adapter.getNotesSince(sku, 0, "SHR_A1");
+    assert.strictEqual(aliceNotesAfter.length, 1);
+    assert.strictEqual(aliceNotesAfter[0].notes, "Alice note");
+
+    const bobNotesAfter = await adapter.getNotesSince(sku, 0, "SHR_B2");
+    assert.strictEqual(bobNotesAfter.length, 0);
+  });
+
+  it("should migrate an existing notes table missing shareId column idempotently", async () => {
+    const adapter = new LocalSqliteAdapter(":memory:");
+    const db = (adapter as any).db;
+    // Simulate legacy schema before shareId column was added
+    db.exec(`
+      CREATE TABLE notes (
+        id TEXT PRIMARY KEY,
+        sku TEXT NOT NULL,
+        teamNumber TEXT NOT NULL,
+        matchId TEXT,
+        ruleCodes TEXT NOT NULL,
+        severity TEXT NOT NULL,
+        notes TEXT NOT NULL,
+        refereeName TEXT NOT NULL,
+        deviceId TEXT NOT NULL,
+        createdAt INTEGER NOT NULL,
+        updatedAt INTEGER NOT NULL,
+        isDeleted INTEGER NOT NULL DEFAULT 0,
+        version INTEGER NOT NULL
+      );
+    `);
+
+    await adapter.init();
+    // Second init must remain idempotent
+    await adapter.init();
+
+    const cols = db.prepare("PRAGMA table_info(notes)").all() as { name: string }[];
+    assert.ok(cols.some((c) => c.name === "shareId"));
+  });
 });

@@ -266,6 +266,57 @@ export function createSyncApp(storageProvider: StorageAdapter) {
     }
   });
 
+  async function authorizeShareSync(
+    storage: StorageAdapter,
+    sku: string,
+    rawShareId: string | undefined,
+    rawDeviceId: string | undefined
+  ): Promise<
+    | { ok: true; shareId: string; deviceId: string }
+    | { ok: false; status: 400 | 403 | 404; error: string }
+  > {
+    const shareId = rawShareId?.trim().toUpperCase();
+    const deviceId = rawDeviceId?.trim();
+
+    if (!shareId || !deviceId) {
+      return {
+        ok: false,
+        status: 400,
+        error: "Missing required parameters: shareId and deviceId",
+      };
+    }
+
+    const session = await storage.getShareSession(shareId);
+    if (!session) {
+      return {
+        ok: false,
+        status: 404,
+        error: "Share session not found or has ended",
+      };
+    }
+
+    if (session.sku.trim().toUpperCase() !== sku.trim().toUpperCase()) {
+      return {
+        ok: false,
+        status: 403,
+        error: "Share session does not match event SKU",
+      };
+    }
+
+    const isMember =
+      session.adminDeviceId === deviceId ||
+      session.participants.some((p) => p.deviceId === deviceId);
+    if (!isMember) {
+      return {
+        ok: false,
+        status: 403,
+        error: "Device is not a member of this share session",
+      };
+    }
+
+    return { ok: true, shareId: session.id, deviceId };
+  }
+
   // Fetch changes since a specific version
   app.get("/api/sync/pull", async (c) => {
     const sku = c.req.query("sku");
@@ -276,7 +327,17 @@ export function createSyncApp(storageProvider: StorageAdapter) {
     }
 
     const storage = c.get("storage");
-    const changes = await storage.getNotesSince(sku, since);
+    const auth = await authorizeShareSync(
+      storage,
+      sku,
+      c.req.query("shareId"),
+      c.req.query("deviceId")
+    );
+    if (!auth.ok) {
+      return c.json({ error: auth.error }, auth.status);
+    }
+
+    const changes = await storage.getNotesSince(sku, since, auth.shareId);
     const latestVersion = changes.reduce((max, n) => Math.max(max, n.version), since);
 
     return c.json({
@@ -295,7 +356,17 @@ export function createSyncApp(storageProvider: StorageAdapter) {
     }
 
     const storage = c.get("storage");
-    const result = await storage.applyNoteChanges(body.sku, body.changes);
+    const auth = await authorizeShareSync(
+      storage,
+      body.sku,
+      body.shareId,
+      body.deviceId
+    );
+    if (!auth.ok) {
+      return c.json({ error: auth.error }, auth.status);
+    }
+
+    const result = await storage.applyNoteChanges(body.sku, body.changes, auth.shareId);
 
     return c.json({
       success: true,

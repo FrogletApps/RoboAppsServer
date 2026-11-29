@@ -28,6 +28,7 @@ export class CloudflareD1Adapter implements StorageAdapter {
           CREATE TABLE IF NOT EXISTS notes (
             id TEXT PRIMARY KEY,
             sku TEXT NOT NULL,
+            shareId TEXT,
             teamNumber TEXT NOT NULL,
             matchId TEXT,
             ruleCodes TEXT NOT NULL,
@@ -59,6 +60,24 @@ export class CloudflareD1Adapter implements StorageAdapter {
           CREATE INDEX IF NOT EXISTS idx_share_sessions_sku ON share_sessions (sku)
         `),
       ]);
+
+      // Idempotent migration for existing databases missing notes.shareId
+      const { results: noteColumns } = await this.db
+        .prepare("PRAGMA table_info(notes)")
+        .all<{ name: string }>();
+      if (!noteColumns?.some((col) => col.name === "shareId")) {
+        try {
+          await this.db.prepare("ALTER TABLE notes ADD COLUMN shareId TEXT").run();
+        } catch (migrationError: any) {
+          if (!String(migrationError?.message || "").toLowerCase().includes("duplicate column")) {
+            throw migrationError;
+          }
+        }
+      }
+      await this.db
+        .prepare("CREATE INDEX IF NOT EXISTS idx_notes_share_ver ON notes (sku, shareId, version)")
+        .run();
+
       this.initialized = true;
     } catch (e) {
       console.error("CloudflareD1Adapter init error:", e);
@@ -87,20 +106,35 @@ export class CloudflareD1Adapter implements StorageAdapter {
     ).run();
   }
 
-  async getNotesSince(sku: string, sinceVersion: number): Promise<IncidentNoteRecord[]> {
-    const { results } = await this.db.prepare(
-      "SELECT * FROM notes WHERE sku = ? AND version > ? ORDER BY version ASC"
-    ).bind(sku, sinceVersion).all<any>();
+  async getNotesSince(sku: string, sinceVersion: number, shareId?: string): Promise<IncidentNoteRecord[]> {
+    const { results } = shareId
+      ? await this.db
+          .prepare("SELECT * FROM notes WHERE sku = ? AND shareId = ? AND version > ? ORDER BY version ASC")
+          .bind(sku, shareId, sinceVersion)
+          .all<any>()
+      : await this.db
+          .prepare("SELECT * FROM notes WHERE sku = ? AND version > ? ORDER BY version ASC")
+          .bind(sku, sinceVersion)
+          .all<any>();
 
     return (results || []).map((r) => ({
       ...r,
+      shareId: r.shareId ?? undefined,
       isDeleted: Boolean(r.isDeleted),
       ruleCodes: JSON.parse(r.ruleCodes),
     }));
   }
 
-  async applyNoteChanges(sku: string, changes: IncidentNoteRecord[]): Promise<{ latestVersion: number }> {
-    const maxVerRow = await this.db.prepare("SELECT MAX(version) as maxVer FROM notes WHERE sku = ?").bind(sku).first<{ maxVer: number | null }>();
+  async applyNoteChanges(sku: string, changes: IncidentNoteRecord[], shareId?: string): Promise<{ latestVersion: number }> {
+    const maxVerRow = shareId
+      ? await this.db
+          .prepare("SELECT MAX(version) as maxVer FROM notes WHERE sku = ? AND shareId = ?")
+          .bind(sku, shareId)
+          .first<{ maxVer: number | null }>()
+      : await this.db
+          .prepare("SELECT MAX(version) as maxVer FROM notes WHERE sku = ?")
+          .bind(sku)
+          .first<{ maxVer: number | null }>();
     let currentMax = maxVerRow?.maxVer ?? 0;
 
     if (!changes || changes.length === 0) {
@@ -109,10 +143,11 @@ export class CloudflareD1Adapter implements StorageAdapter {
 
     const D1_BATCH_LIMIT = 100;
     const insertSql = `
-      INSERT INTO notes (id, sku, teamNumber, matchId, ruleCodes, severity, notes, refereeName, deviceId, createdAt, updatedAt, isDeleted, version)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO notes (id, sku, shareId, teamNumber, matchId, ruleCodes, severity, notes, refereeName, deviceId, createdAt, updatedAt, isDeleted, version)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         sku=excluded.sku,
+        shareId=COALESCE(notes.shareId, excluded.shareId),
         teamNumber=excluded.teamNumber,
         matchId=excluded.matchId,
         ruleCodes=excluded.ruleCodes,
@@ -125,6 +160,7 @@ export class CloudflareD1Adapter implements StorageAdapter {
         isDeleted=excluded.isDeleted,
         version=excluded.version
       WHERE excluded.updatedAt > notes.updatedAt
+        AND (notes.shareId IS NULL OR excluded.shareId IS NULL OR notes.shareId = excluded.shareId)
     `;
 
     for (let i = 0; i < changes.length; i += D1_BATCH_LIMIT) {
@@ -136,7 +172,8 @@ export class CloudflareD1Adapter implements StorageAdapter {
         statements.push(
           this.db.prepare(insertSql).bind(
             record.id,
-            record.sku,
+            sku || record.sku,
+            shareId ?? record.shareId ?? null,
             record.teamNumber,
             record.matchId ?? null,
             JSON.stringify(record.ruleCodes || []),
@@ -334,7 +371,11 @@ export class CloudflareD1Adapter implements StorageAdapter {
     if (updatedParticipants.length === 0) {
       await this.db.batch([
         this.db.prepare("DELETE FROM share_sessions WHERE id = ?").bind(shareId),
-        this.db.prepare("DELETE FROM notes WHERE sku = ?").bind(session.sku),
+        this.db
+          .prepare(
+            "DELETE FROM notes WHERE shareId = ? OR (sku = ? AND shareId IS NULL AND NOT EXISTS (SELECT 1 FROM share_sessions WHERE sku = ? AND id != ?))"
+          )
+          .bind(shareId, session.sku, session.sku, shareId),
       ]);
       return { session: null, deleted: true };
     }

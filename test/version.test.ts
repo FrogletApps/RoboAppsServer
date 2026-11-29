@@ -372,7 +372,7 @@ describe("Server Version Endpoints, Name Override & Headers", () => {
 
   it("includes X-Server-Version header on other API endpoints", async () => {
     const app = createSyncApp(new DummyStorageAdapter());
-    const res = await app.request("/api/sync/pull?sku=RE-V5RC-26-0001");
+    const res = await app.request("/api/share/check?sku=RE-V5RC-26-0001");
 
     assert.strictEqual(res.status, 200);
     assert.strictEqual(res.headers.get("X-Server-Version"), SERVER_VERSION);
