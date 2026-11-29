@@ -1,6 +1,6 @@
 {
   "name": "roboapps-server",
-  "version": "2026.11.29+4",
+  "version": "2026.11.29+5",
   "type": "module",
   "private": true,
   "description": "RoboApps Server - Universal sync and API server for RoboRef and RoboApps, deployable to Cloudflare Workers and Raspberry Pi",
