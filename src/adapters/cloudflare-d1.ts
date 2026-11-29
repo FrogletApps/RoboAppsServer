@@ -258,7 +258,9 @@ export class CloudflareD1Adapter implements StorageAdapter {
     let targetSessions: ShareSessionRecord[] = [];
     if (shareId) {
       const s = await this.getShareSession(shareId);
-      if (s) targetSessions.push(s);
+      if (s && (s.participants.some((p) => p.deviceId === deviceId) || s.adminDeviceId === deviceId)) {
+        targetSessions.push(s);
+      }
     } else {
       // Optimize session lookup in D1 by filtering on adminDeviceId or deviceId in participantsJson
       const escapedDeviceId = JSON.stringify(deviceId).slice(1, -1).replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");

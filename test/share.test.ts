@@ -241,6 +241,106 @@ describe("Secure Share Server Endpoints", () => {
     assert.ok(json2.message.includes("Alice Head Ref"));
     assert.strictEqual(json2.existingShares.length, 1);
     assert.strictEqual(json2.existingShares[0].adminRefereeName, "Alice Head Ref");
+    assert.strictEqual(json2.existingShares[0].id, undefined);
+    assert.strictEqual("id" in json2.existingShares[0], false);
+  });
+
+  it("GET /api/share/check omits share id from activeShares summary", async () => {
+    const storage = new MockShareStorageAdapter();
+    const app = createSyncApp(storage);
+
+    await app.request("/api/share/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sku: "RE-VRC-24-1234",
+        adminDeviceId: "dev-admin-1",
+        adminRefereeName: "Alice Head Ref",
+      }),
+    });
+
+    const checkRes = await app.request("/api/share/check?sku=RE-VRC-24-1234");
+    assert.strictEqual(checkRes.status, 200);
+    const checkJson = await checkRes.json();
+    assert.strictEqual(checkJson.activeShares.length, 1);
+    assert.strictEqual(checkJson.activeShares[0].sku, "RE-VRC-24-1234");
+    assert.strictEqual(checkJson.activeShares[0].adminRefereeName, "Alice Head Ref");
+    assert.strictEqual(checkJson.activeShares[0].participantCount, 1);
+    assert.strictEqual(checkJson.activeShares[0].id, undefined);
+    assert.strictEqual("id" in checkJson.activeShares[0], false);
+  });
+
+  it("POST /api/share/join rejects missing or empty shareId even when sku is provided", async () => {
+    const storage = new MockShareStorageAdapter();
+    const app = createSyncApp(storage);
+
+    await app.request("/api/share/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sku: "RE-VRC-24-1234",
+        adminDeviceId: "dev-admin-1",
+        adminRefereeName: "Alice Head Ref",
+      }),
+    });
+
+    // Missing shareId with sku
+    const resMissing = await app.request("/api/share/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sku: "RE-VRC-24-1234",
+        deviceId: "dev-intruder",
+        refereeName: "Intruder",
+      }),
+    });
+    assert.strictEqual(resMissing.status, 400);
+
+    // Empty string shareId with sku (simulates older client after id is omitted)
+    const resEmpty = await app.request("/api/share/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: "   ",
+        sku: "RE-VRC-24-1234",
+        deviceId: "dev-intruder",
+        refereeName: "Intruder",
+      }),
+    });
+    assert.strictEqual(resEmpty.status, 400);
+
+    // Verify intruder was never added to the session
+    assert.strictEqual(storage.shareSessions[0].participants.length, 1);
+  });
+
+  it("POST /api/share/update-name does not leak session or shareId to non-member querying by sku", async () => {
+    const storage = new MockShareStorageAdapter();
+    const app = createSyncApp(storage);
+
+    await app.request("/api/share/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sku: "RE-VRC-24-1234",
+        adminDeviceId: "dev-admin-1",
+        adminRefereeName: "Alice Head Ref",
+      }),
+    });
+
+    const probeRes = await app.request("/api/share/update-name", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sku: "RE-VRC-24-1234",
+        deviceId: "dev-intruder",
+        refereeName: "Intruder",
+      }),
+    });
+
+    assert.strictEqual(probeRes.status, 200);
+    const probeJson = await probeRes.json();
+    assert.strictEqual(probeJson.session, null);
+    assert.deepStrictEqual(probeJson.updatedSessions, []);
   });
 
   it("POST /api/share/join allows a peer referee to join active share", async () => {

@@ -329,7 +329,6 @@ export function createSyncApp(storageProvider: StorageAdapter) {
     return c.json({
       sku,
       activeShares: activeShares.map((s) => ({
-        id: s.id,
         sku: s.sku,
         adminRefereeName: s.adminRefereeName,
         participantCount: s.participants.length,
@@ -363,7 +362,6 @@ export function createSyncApp(storageProvider: StorageAdapter) {
             error: "SHARE_ALREADY_EXISTS",
             message: `A share session for ${body.sku} already exists and is hosted by ${existing.adminRefereeName}`,
             existingShares: activeShares.map((s) => ({
-              id: s.id,
               sku: s.sku,
               adminRefereeName: s.adminRefereeName,
               participantCount: s.participants.length,
@@ -447,17 +445,10 @@ export function createSyncApp(storageProvider: StorageAdapter) {
     }
 
     const storage = c.get("storage");
-    let targetShareId = body.shareId?.trim().toUpperCase();
-
-    if (!targetShareId && body.sku) {
-      const active = await storage.getActiveSharesForSku(body.sku);
-      if (active.length > 0) {
-        targetShareId = active[0].id;
-      }
-    }
+    const targetShareId = body.shareId?.trim().toUpperCase();
 
     if (!targetShareId) {
-      return c.json({ error: "No active share session found to join" }, 404);
+      return c.json({ error: "Missing required field: shareId" }, 400);
     }
 
     const session = await storage.getShareSession(targetShareId);
@@ -496,15 +487,27 @@ export function createSyncApp(storageProvider: StorageAdapter) {
 
     if (!targetShareId && body.sku) {
       const active = await storage.getActiveSharesForSku(body.sku);
-      if (active.length > 0) {
-        targetShareId = active[0].id;
+      const memberSession = active.find(
+        (s) => s.adminDeviceId === body.deviceId || s.participants.some((p) => p.deviceId === body.deviceId)
+      );
+      if (!memberSession) {
+        return c.json({
+          success: true,
+          session: null,
+          updatedSessions: [],
+        });
       }
+      targetShareId = memberSession.id;
     }
 
-    const updatedSessions = await storage.updateParticipantName(
-      body.deviceId,
-      body.refereeName.trim(),
-      targetShareId
+    const updatedSessions = (
+      await storage.updateParticipantName(
+        body.deviceId,
+        body.refereeName.trim(),
+        targetShareId
+      )
+    ).filter(
+      (s) => s.adminDeviceId === body.deviceId || s.participants.some((p) => p.deviceId === body.deviceId)
     );
 
     return c.json({
