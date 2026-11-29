@@ -32,16 +32,22 @@ npm run dev:cf
 
 ### Build & Test
 ```bash
-# Typecheck, run tests, and compile Node.js bundle
+# Typecheck, run tests, automatically increment version (YYYY.M.D+N), and compile Node.js bundle
 ./scripts/build.ps1   # Windows (PowerShell)
 ./scripts/build.sh    # Linux / macOS
 ```
 
-### Bumping the Version
+### Automatic Versioning (`YYYY.M.D+N`)
+Builds (`npm run build:node`, `./scripts/build.ps1`, `./scripts/build.sh`) and deploys (`npm run deploy:cf:test`, `npm run deploy:cf:live`, `./scripts/deploy.ps1`, `./scripts/deploy.sh`) automatically increment the version using the current date and daily build count (`YYYY.M.D+1` on a new date, incrementing `+N` on subsequent builds the same day), keeping `package.json`, `package-lock.json`, and `src/core/version.ts` in sync.
+
 ```bash
-# Sets today's unpadded date (YYYY.M.D+1) or increments +N if already today
-# Updates package.json, package-lock.json, and src/core/version.ts together
+# Manually force a version bump
 npm run bump
+
+# Skip automatic version bumping for a single build/deploy
+./scripts/build.ps1 -SkipVersionBump      # Windows (PowerShell)
+./scripts/build.sh --skip-version-bump    # Linux / macOS
+SKIP_VERSION_BUMP=1 npm run build:node    # Direct npm script
 ```
 
 ## Deploying to Cloudflare Workers

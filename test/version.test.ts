@@ -1,12 +1,19 @@
 import { describe, it } from "node:test";
 import assert from "node:assert";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { createSyncApp } from "../src/core/app.js";
 import { DEFAULT_SERVER_NAME, resolveServerName, SERVER_VERSION } from "../src/core/version.js";
 // @ts-expect-error ESM script module without declaration file
-import { bumpVersionFiles, computeNextVersion } from "../scripts/bump-version.mjs";
+import {
+  bumpVersionFiles,
+  computeNextVersion,
+  isVersionBumpSkipped,
+  runBumpCli,
+} from "../scripts/bump-version.mjs";
 import type {
   EventRecord,
   IncidentNoteRecord,
@@ -108,6 +115,139 @@ describe("Server Version Endpoints, Name Override & Headers", () => {
       });
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("isVersionBumpSkipped recognizes truthy and falsy SKIP_VERSION_BUMP values", () => {
+    assert.strictEqual(isVersionBumpSkipped({}), false);
+    assert.strictEqual(isVersionBumpSkipped({ SKIP_VERSION_BUMP: "" }), false);
+    assert.strictEqual(isVersionBumpSkipped({ SKIP_VERSION_BUMP: "0" }), false);
+    assert.strictEqual(isVersionBumpSkipped({ SKIP_VERSION_BUMP: "false" }), false);
+    assert.strictEqual(isVersionBumpSkipped({ SKIP_VERSION_BUMP: "no" }), false);
+    assert.strictEqual(isVersionBumpSkipped({ SKIP_VERSION_BUMP: "1" }), true);
+    assert.strictEqual(isVersionBumpSkipped({ SKIP_VERSION_BUMP: "true" }), true);
+    assert.strictEqual(isVersionBumpSkipped({ SKIP_VERSION_BUMP: "TRUE" }), true);
+    assert.strictEqual(isVersionBumpSkipped({ SKIP_VERSION_BUMP: " yes " }), true);
+  });
+
+  it("runBumpCli skips when SKIP_VERSION_BUMP is set unless --force is passed", () => {
+    const tempRoot = mkdtempSync(path.join(tmpdir(), "roboapps-bump-cli-"));
+    try {
+      mkdirSync(path.join(tempRoot, "src", "core"), { recursive: true });
+      writeFileSync(
+        path.join(tempRoot, "package.json"),
+        JSON.stringify({ name: "roboapps-server", version: "2026.11.26+1" }, null, 2) + "\n",
+        "utf8"
+      );
+      writeFileSync(
+        path.join(tempRoot, "src", "core", "version.ts"),
+        'export const SERVER_VERSION = "v2026.11.26+1";\n',
+        "utf8"
+      );
+
+      const logs: string[] = [];
+      const nov29 = new Date(2026, 10, 29);
+
+      const skippedRes = runBumpCli({
+        argv: ["--root", tempRoot],
+        env: { SKIP_VERSION_BUMP: "1" },
+        now: nov29,
+        log: (msg: string) => logs.push(msg),
+      });
+      assert.deepStrictEqual(skippedRes, { skipped: true });
+      assert.strictEqual(
+        JSON.parse(readFileSync(path.join(tempRoot, "package.json"), "utf8")).version,
+        "2026.11.26+1"
+      );
+
+      const forcedRes = runBumpCli({
+        argv: ["--root", tempRoot, "--force"],
+        env: { SKIP_VERSION_BUMP: "1" },
+        now: nov29,
+        log: (msg: string) => logs.push(msg),
+      });
+      assert.deepStrictEqual(forcedRes, {
+        skipped: false,
+        previousVersion: "2026.11.26+1",
+        nextVersion: "2026.11.29+1",
+        serverVersion: "v2026.11.29+1",
+      });
+      assert.strictEqual(
+        JSON.parse(readFileSync(path.join(tempRoot, "package.json"), "utf8")).version,
+        "2026.11.29+1"
+      );
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("bump-version.mjs CLI increments consecutive builds on today's date and respects SKIP_VERSION_BUMP", () => {
+    const tempRoot = mkdtempSync(path.join(tmpdir(), "roboapps-bump-exec-"));
+    const scriptPath = fileURLToPath(new URL("../scripts/bump-version.mjs", import.meta.url));
+    try {
+      mkdirSync(path.join(tempRoot, "src", "core"), { recursive: true });
+      writeFileSync(
+        path.join(tempRoot, "package.json"),
+        JSON.stringify({ name: "roboapps-server", version: "2020.1.1+1" }, null, 2) + "\n",
+        "utf8"
+      );
+      writeFileSync(
+        path.join(tempRoot, "src", "core", "version.ts"),
+        'export const SERVER_VERSION = "v2020.1.1+1";\n',
+        "utf8"
+      );
+
+      const now = new Date();
+      const today = `${now.getFullYear()}.${now.getMonth() + 1}.${now.getDate()}`;
+      const cleanEnv = { ...process.env };
+      delete cleanEnv.SKIP_VERSION_BUMP;
+
+      execFileSync(process.execPath, [scriptPath, "--root", tempRoot], { env: cleanEnv });
+      assert.strictEqual(
+        JSON.parse(readFileSync(path.join(tempRoot, "package.json"), "utf8")).version,
+        `${today}+1`
+      );
+      assert.ok(
+        readFileSync(path.join(tempRoot, "src", "core", "version.ts"), "utf8").includes(
+          `export const SERVER_VERSION = "v${today}+1";`
+        )
+      );
+
+      execFileSync(process.execPath, [scriptPath, "--root", tempRoot], { env: cleanEnv });
+      assert.strictEqual(
+        JSON.parse(readFileSync(path.join(tempRoot, "package.json"), "utf8")).version,
+        `${today}+2`
+      );
+
+      execFileSync(process.execPath, [scriptPath, "--root", tempRoot], {
+        env: { ...cleanEnv, SKIP_VERSION_BUMP: "1" },
+      });
+      assert.strictEqual(
+        JSON.parse(readFileSync(path.join(tempRoot, "package.json"), "utf8")).version,
+        `${today}+2`
+      );
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("wires automatic version bumping into build and deploy npm scripts but not dev/test/typecheck", () => {
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+      scripts: Record<string, string>;
+    };
+
+    for (const scriptName of ["build:node", "deploy:cf:test", "deploy:cf:live"]) {
+      assert.ok(
+        pkg.scripts[scriptName]?.includes("scripts/bump-version.mjs"),
+        `Expected npm script "${scriptName}" to run scripts/bump-version.mjs`
+      );
+    }
+
+    for (const scriptName of ["dev:node", "dev:cf", "dev:cf:live", "typecheck", "test"]) {
+      assert.ok(
+        !pkg.scripts[scriptName]?.includes("scripts/bump-version.mjs"),
+        `Expected npm script "${scriptName}" NOT to bump version automatically`
+      );
     }
   });
 

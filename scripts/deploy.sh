@@ -4,6 +4,7 @@ set -e
 ENV="test"
 SKIP_BUILD=false
 SKIP_TESTS=false
+SKIP_VERSION_BUMP=false
 
 # Parse arguments
 while [[ $# -gt 0 ]]; do
@@ -20,6 +21,10 @@ while [[ $# -gt 0 ]]; do
       SKIP_TESTS=true
       shift
       ;;
+    --skip-version-bump)
+      SKIP_VERSION_BUMP=true
+      shift
+      ;;
     *)
       echo "Unknown argument: $1"
       exit 1
@@ -33,11 +38,14 @@ ROOT_DIR="$SCRIPT_DIR/.."
 # Step 1: Server verification & build
 if [ "$SKIP_BUILD" = false ]; then
   echo ">>> Step 1/2: Building & Verifying RoboApps Server..."
+  BUILD_ARGS=()
   if [ "$SKIP_TESTS" = true ]; then
-    "$SCRIPT_DIR/build.sh" --skip-tests
-  else
-    "$SCRIPT_DIR/build.sh"
+    BUILD_ARGS+=(--skip-tests)
   fi
+  if [ "$SKIP_VERSION_BUMP" = true ]; then
+    BUILD_ARGS+=(--skip-version-bump)
+  fi
+  "$SCRIPT_DIR/build.sh" "${BUILD_ARGS[@]}"
 else
   echo ">>> Step 1/2: Skipping server build..."
 fi
@@ -45,4 +53,7 @@ fi
 # Step 2: Cloudflare Worker deploy
 echo -e "\n>>> Step 2/2: Deploying RoboApps Server Worker to Cloudflare ($ENV environment)..."
 cd "$ROOT_DIR"
+if [ "$SKIP_BUILD" = true ] && [ "$SKIP_VERSION_BUMP" = false ]; then
+  node scripts/bump-version.mjs
+fi
 npx wrangler deploy --env "$ENV"

@@ -1,14 +1,18 @@
 <#
 .SYNOPSIS
-  Typechecks, tests, and builds the RoboApps Server (Node.js & Cloudflare Worker).
+  Typechecks, tests, increments the version, and builds the RoboApps Server (Node.js & Cloudflare Worker).
 .PARAMETER SkipTests
   Skips running the unit/integration test suite during the build.
+.PARAMETER SkipVersionBump
+  Skips automatically incrementing the server version during the build.
 .EXAMPLE
   .\scripts\build.ps1
   .\scripts\build.ps1 -SkipTests
+  .\scripts\build.ps1 -SkipVersionBump
 #>
 param (
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [switch]$SkipVersionBump
 )
 
 $ErrorActionPreference = "Stop"
@@ -39,9 +43,25 @@ try {
         Write-Host "`n>>> Step 2/3: Skipping tests..." -ForegroundColor Yellow
     }
 
-    Write-Host "`n>>> Step 3/3: Compiling Node.js bundle (tsc)..." -ForegroundColor Cyan
-    npm run build:node
-    if ($LASTEXITCODE -ne 0) { throw "Server build failed" }
+    $previousSkipVersionBump = $env:SKIP_VERSION_BUMP
+    if ($SkipVersionBump) {
+        Write-Host "`n>>> Step 3/3: Compiling Node.js bundle (tsc, skipping version bump)..." -ForegroundColor Cyan
+        $env:SKIP_VERSION_BUMP = "1"
+    } else {
+        Write-Host "`n>>> Step 3/3: Incrementing version & compiling Node.js bundle (tsc)..." -ForegroundColor Cyan
+    }
+    try {
+        npm run build:node
+        if ($LASTEXITCODE -ne 0) { throw "Server build failed" }
+    } finally {
+        if ($SkipVersionBump) {
+            if ($null -eq $previousSkipVersionBump) {
+                Remove-Item Env:SKIP_VERSION_BUMP -ErrorAction SilentlyContinue
+            } else {
+                $env:SKIP_VERSION_BUMP = $previousSkipVersionBump
+            }
+        }
+    }
 
     Write-Host "`n>>> RoboApps Server build completed successfully." -ForegroundColor Green
 } finally {

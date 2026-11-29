@@ -2,11 +2,16 @@
 set -e
 
 SKIP_TESTS=false
+SKIP_VERSION_BUMP=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --skip-tests)
       SKIP_TESTS=true
+      shift
+      ;;
+    --skip-version-bump)
+      SKIP_VERSION_BUMP=true
       shift
       ;;
     *)
@@ -40,7 +45,12 @@ else
   echo -e "\n>>> Step 2/3: Skipping tests..."
 fi
 
-echo -e "\n>>> Step 3/3: Compiling Node.js bundle (tsc)..."
-npm run build:node
+if [ "$SKIP_VERSION_BUMP" = true ]; then
+  echo -e "\n>>> Step 3/3: Compiling Node.js bundle (tsc, skipping version bump)..."
+  SKIP_VERSION_BUMP=1 npm run build:node
+else
+  echo -e "\n>>> Step 3/3: Incrementing version & compiling Node.js bundle (tsc)..."
+  npm run build:node
+fi
 
 echo -e "\n>>> RoboApps Server build completed successfully."

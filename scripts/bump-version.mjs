@@ -68,12 +68,45 @@ export function bumpVersionFiles(rootDir, now = new Date()) {
   return { previousVersion, nextVersion, serverVersion };
 }
 
+export function isVersionBumpSkipped(env = process.env) {
+  const raw = env?.SKIP_VERSION_BUMP;
+  if (typeof raw !== "string") return false;
+  const normalized = raw.trim().toLowerCase();
+  return normalized === "1" || normalized === "true" || normalized === "yes";
+}
+
+export function runBumpCli({
+  argv = process.argv.slice(2),
+  env = process.env,
+  defaultRootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."),
+  now = new Date(),
+  log = console.log,
+} = {}) {
+  const force = argv.includes("--force");
+  let rootDir = defaultRootDir;
+
+  const rootIdx = argv.indexOf("--root");
+  if (rootIdx !== -1) {
+    const providedRoot = argv[rootIdx + 1];
+    if (!providedRoot) {
+      throw new Error("Missing path after --root");
+    }
+    rootDir = path.resolve(providedRoot);
+  }
+
+  if (!force && isVersionBumpSkipped(env)) {
+    log(`Skipping version bump (SKIP_VERSION_BUMP=${env.SKIP_VERSION_BUMP})`);
+    return { skipped: true };
+  }
+
+  const { previousVersion, nextVersion, serverVersion } = bumpVersionFiles(rootDir, now);
+  log(`Bumped version: ${previousVersion} -> ${nextVersion} (${serverVersion})`);
+  return { skipped: false, previousVersion, nextVersion, serverVersion };
+}
+
 const isDirectExecution =
   process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
 if (isDirectExecution) {
-  const scriptDir = path.dirname(fileURLToPath(import.meta.url));
-  const rootDir = path.resolve(scriptDir, "..");
-  const { previousVersion, nextVersion, serverVersion } = bumpVersionFiles(rootDir);
-  console.log(`Bumped version: ${previousVersion} -> ${nextVersion} (${serverVersion})`);
+  runBumpCli();
 }
