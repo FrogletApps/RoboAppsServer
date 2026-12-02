@@ -1,5 +1,5 @@
 export const DEFAULT_SERVER_NAME = "RoboApps Server";
-export const SERVER_VERSION = "v2026.11.29+5";
+export const SERVER_VERSION = "v2026.11.29+6";
 
 export function resolveServerName(override?: string): string {
   const trimmed = typeof override === "string" ? override.trim() : "";
