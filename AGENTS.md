@@ -22,8 +22,8 @@ Welcome! This file (`AGENTS.md`) contains primary guidelines and context for AI 
 - Do not introduce Node-only dependencies into `src/core/` or `src/index.cf.ts`.
 
 ### B. Environment & Deployment Guardrails
-- **Test Environment Only**: AI agents may build, test, and deploy ONLY to the **Test** environment (e.g. `npm run deploy:cf:test`, `npx wrangler deploy --env test`, or `./scripts/deploy.ps1 test`).
-- **Live / Production Protection**: AI agents are strictly **PROHIBITED** from executing production deployment commands (e.g. `npm run deploy:cf:live`, `npx wrangler deploy --env live`, or `./scripts/deploy.ps1 live`) or modifying live production infrastructure directly. Production deployments must be executed manually by the maintainer.
+- **Test Environment Only**: AI agents may build, test, and deploy ONLY to the **Test** environment (e.g. `npm run deploy:cf:test`, `npx cf deploy --mode test`, or `./scripts/deploy.ps1 test`).
+- **Live / Production Protection**: AI agents are strictly **PROHIBITED** from executing production deployment commands (e.g. `npm run deploy:cf:live`, `npx cf deploy --mode live`, or `./scripts/deploy.ps1 live`) or modifying live production infrastructure directly. Production deployments must be executed manually by the maintainer.
 
 ---
 
@@ -35,6 +35,6 @@ npm run typecheck      # TypeScript typecheck
 npm test               # Run test suite
 npm run build:node     # Compile Node.js output to dist/
 npm run dev:node       # Run local Node.js server
-npm run dev:cf         # Run Cloudflare Worker locally (wrangler)
+npm run dev:cf         # Run Cloudflare Worker locally (cf)
 npm run deploy:cf:test # Deploy to test environment (Test Only)
 ```

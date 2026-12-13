@@ -25,7 +25,7 @@ npm install
 npm run dev:node
 ```
 
-### Run Locally (Cloudflare Worker / Wrangler)
+### Run Locally (Cloudflare Worker / cf CLI)
 ```bash
 npm run dev:cf
 ```
@@ -52,7 +52,7 @@ SKIP_VERSION_BUMP=1 npm run build:node    # Direct npm script
 
 ## Deploying to Cloudflare Workers
 
-Configured in `wrangler.toml` with path-based API routes (`test.roboref.app/api/*`, `test.robovolunteers.link/api/*`, `roboref.app/api/*`, and `robovolunteers.link/api/*`):
+Configured in `cloudflare.config.ts` with path-based API routes (`test.roboref.app/api/*`, `test.robovolunteers.link/api/*`, `roboref.app/api/*`, and `robovolunteers.link/api/*`):
 
 ```bash
 # Deploy to Test environment (roboapps-server-test)
@@ -67,6 +67,6 @@ Configured in `wrangler.toml` with path-based API routes (`test.roboref.app/api/
 ### Required Worker Secrets
 Before first deployment to a new Worker, configure your VEX Events API token secret:
 ```bash
-npx wrangler secret put VEX_EVENTS_TOKEN --env test
-npx wrangler secret put VEX_EVENTS_TOKEN --env live
+npx cf workers secrets update VEX_EVENTS_TOKEN --worker roboapps-server-test
+npx cf workers secrets update VEX_EVENTS_TOKEN --worker roboapps-server
 ```

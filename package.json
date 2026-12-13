@@ -1,16 +1,18 @@
 {
   "name": "roboapps-server",
-  "version": "2026.12.13+1",
+  "version": "2026.12.13+3",
   "type": "module",
   "private": true,
   "description": "RoboApps Server - Universal sync and API server for RoboRef and RoboApps, deployable to Cloudflare Workers and Raspberry Pi",
   "main": "src/index.node.ts",
   "scripts": {
     "bump": "node scripts/bump-version.mjs --force",
-    "dev:cf": "wrangler dev",
-    "dev:cf:live": "wrangler dev --env live",
-    "deploy:cf:test": "node scripts/bump-version.mjs && wrangler deploy --env test",
-    "deploy:cf:live": "node scripts/bump-version.mjs && wrangler deploy --env live",
+    "dev:cf": "cf dev",
+    "dev:cf:live": "cf dev --mode live",
+    "build:cf": "cf build",
+    "deploy:cf:test": "node scripts/bump-version.mjs && cf deploy --mode test",
+    "deploy:cf:live": "node scripts/bump-version.mjs && cf deploy --mode live",
+    "cf-typegen": "cf workers types",
     "dev:node": "tsx watch src/index.node.ts",
     "start:node": "tsx src/index.node.ts",
     "build:node": "node scripts/bump-version.mjs && tsc",
@@ -24,11 +26,13 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.0.0",
     "@cloudflare/workers-types": "^5.20261210.1",
     "@types/node": "^26.6.12",
+    "cf": "^1.1.0",
     "tsx": "^4.23.16",
     "typescript": "^7.0.2",
-    "wrangler": "^4.173.1"
+    "vite": "^8.0.0"
   },
   "allowScripts": {
     "esbuild@0.28.2": true,

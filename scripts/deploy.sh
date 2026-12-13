@@ -56,4 +56,4 @@ cd "$ROOT_DIR"
 if [ "$SKIP_BUILD" = true ] && [ "$SKIP_VERSION_BUMP" = false ]; then
   node scripts/bump-version.mjs
 fi
-npx wrangler deploy --env "$ENV"
+npx cf deploy --mode "$ENV"

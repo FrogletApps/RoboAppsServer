@@ -50,7 +50,7 @@ try {
         node scripts/bump-version.mjs
         if ($LASTEXITCODE -ne 0) { throw "Version bump failed" }
     }
-    npx wrangler deploy --env $Environment
+    npx cf deploy --mode $Environment
 } finally {
     Pop-Location
 }

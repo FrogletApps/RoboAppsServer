@@ -1,6 +1,6 @@
 version: 2
 updates:
-  # Server npm packages (Hono, Cloudflare Workers, Wrangler, Zod, etc.)
+  # Server npm packages (Hono, Cloudflare Workers, cf CLI, Zod, etc.)
   - package-ecosystem: "npm"
     directory: "/"
     schedule:
