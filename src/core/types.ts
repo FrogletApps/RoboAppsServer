@@ -45,6 +45,7 @@ export interface MatchRecord {
 export const MAX_PHOTO_SIZE_BYTES = 250 * 1024; // 250 KB per compressed photo
 export const MAX_PHOTOS_PER_NOTE = 20;
 export const DEFAULT_PHOTO_RETENTION_DAYS = 60;
+export const DEFAULT_SESSION_RETENTION_DAYS = 30;
 
 export interface IncidentNoteRecord {
   id: string; // UUID v4
@@ -110,7 +111,13 @@ export interface ShareSessionRecord {
   adminRefereeName: string;
   createdAt: number;
   updatedAt: number;
+  expiresAt?: number;
   participants: ShareParticipant[];
+}
+
+export interface PurgeExpiredSessionsResult {
+  purgedSessionIds: string[];
+  deletedPhotoKeys: string[];
 }
 
 export interface ShareSessionSummary {
@@ -140,6 +147,8 @@ export interface StorageAdapter {
     deviceId: string
   ): Promise<{ session: ShareSessionRecord | null; deleted: boolean; deletedPhotoKeys?: string[] }>;
   deleteShareSession(shareId: string): Promise<void>;
+  touchShareSession?(shareId: string, updatedAt?: number): Promise<void>;
+  purgeExpiredSessions?(cutoffTimestampMs: number): Promise<PurgeExpiredSessionsResult>;
   purgeSkuNotes(sku: string): Promise<void>;
   savePhotoMeta?(meta: NotePhotoMeta): Promise<void>;
   getPhotoMeta?(id: string): Promise<NotePhotoMeta | null>;

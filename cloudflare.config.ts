@@ -37,6 +37,7 @@ export default defineConfig((ctx) => {
             ENVIRONMENT: bindings.text("live"),
             SERVER_NAME: bindings.text("RoboApps Server"),
             PHOTO_RETENTION_DAYS: bindings.text("60"),
+            SESSION_RETENTION_DAYS: bindings.text("30"),
             DB: bindings.d1({
               name: "roboref-db",
               id: "4cc2e2c6-eec4-4f55-bc95-481ca4d3c59e",
@@ -81,6 +82,7 @@ export default defineConfig((ctx) => {
             ENVIRONMENT: bindings.text("test"),
             SERVER_NAME: bindings.text("RoboApps Server (Test)"),
             PHOTO_RETENTION_DAYS: bindings.text("60"),
+            SESSION_RETENTION_DAYS: bindings.text("30"),
             DB: bindings.d1({
               name: "roboref-test-db",
               id: "8bcc2138-47d7-4b1b-9f57-e668abe27b42",

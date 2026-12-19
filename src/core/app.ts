@@ -3,10 +3,12 @@ import { cors } from "hono/cors";
 import { logger } from "hono/logger";
 import {
   DEFAULT_PHOTO_RETENTION_DAYS,
+  DEFAULT_SESSION_RETENTION_DAYS,
   MAX_PHOTO_SIZE_BYTES,
   MAX_PHOTOS_PER_NOTE,
   type HealthResponse,
   type PhotoBlobStore,
+  type ShareSessionRecord,
   type StorageAdapter,
   type SyncPushPayload,
   type VersionResponse,
@@ -22,6 +24,23 @@ export function resolvePhotoRetentionDays(raw?: string): number {
     (typeof process !== "undefined" ? process.env?.PHOTO_RETENTION_DAYS : undefined);
   const parsed = value ? parseInt(value, 10) : NaN;
   return Number.isFinite(parsed) && parsed >= 1 ? parsed : DEFAULT_PHOTO_RETENTION_DAYS;
+}
+
+export function resolveSessionRetentionDays(raw?: string): number {
+  const value =
+    raw ??
+    (typeof process !== "undefined" ? process.env?.SESSION_RETENTION_DAYS : undefined);
+  const parsed = value ? parseInt(value, 10) : NaN;
+  return Number.isFinite(parsed) && parsed >= 1 ? parsed : DEFAULT_SESSION_RETENTION_DAYS;
+}
+
+export function isSessionExpired(
+  session: Pick<ShareSessionRecord, "updatedAt">,
+  retentionDays: number = DEFAULT_SESSION_RETENTION_DAYS,
+  nowMs: number = Date.now()
+): boolean {
+  const safeDays = Math.max(1, retentionDays);
+  return session.updatedAt < nowMs - safeDays * MS_PER_DAY;
 }
 
 export function detectImageMimeType(bytes: Uint8Array): "image/jpeg" | "image/webp" | "image/png" | null {
@@ -75,6 +94,28 @@ export async function purgeExpiredPhotos(
   return { purgedCount: expiredKeys.length };
 }
 
+export async function purgeExpiredSessions(
+  storage: StorageAdapter,
+  photoStore: PhotoBlobStore | undefined,
+  retentionDays: number = DEFAULT_SESSION_RETENTION_DAYS,
+  nowMs: number = Date.now()
+): Promise<{ purgedSessions: number; purgedSessionIds: string[]; purgedPhotos: number }> {
+  if (!storage.purgeExpiredSessions) {
+    return { purgedSessions: 0, purgedSessionIds: [], purgedPhotos: 0 };
+  }
+  const safeDays = Math.max(1, retentionDays);
+  const cutoffMs = nowMs - safeDays * MS_PER_DAY;
+  const { purgedSessionIds, deletedPhotoKeys } = await storage.purgeExpiredSessions(cutoffMs);
+  if (deletedPhotoKeys.length > 0 && photoStore) {
+    await photoStore.delete(deletedPhotoKeys);
+  }
+  return {
+    purgedSessions: purgedSessionIds.length,
+    purgedSessionIds,
+    purgedPhotos: deletedPhotoKeys.length,
+  };
+}
+
 export interface AppEnv {
   Bindings?: {
     DB?: any;
@@ -82,6 +123,7 @@ export interface AppEnv {
     ENVIRONMENT?: string;
     SERVER_NAME?: string;
     PHOTO_RETENTION_DAYS?: string;
+    SESSION_RETENTION_DAYS?: string;
     VEX_EVENTS_TOKEN?: string;
     VEX_API_KEY?: string;
     ALLOWED_ORIGINS?: string;
@@ -343,14 +385,78 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
     }
   });
 
+  function withSessionExpiry(session: ShareSessionRecord, retentionDays: number): ShareSessionRecord {
+    const safeDays = Math.max(1, retentionDays);
+    return {
+      ...session,
+      expiresAt: session.updatedAt + safeDays * MS_PER_DAY,
+    };
+  }
+
+  async function expireSessionIfNeeded(
+    storage: StorageAdapter,
+    photoStore: PhotoBlobStore | undefined,
+    session: ShareSessionRecord,
+    retentionDays: number,
+    nowMs: number = Date.now()
+  ): Promise<boolean> {
+    if (!isSessionExpired(session, retentionDays, nowMs)) {
+      return false;
+    }
+    try {
+      if (storage.purgeExpiredSessions) {
+        await purgeExpiredSessions(storage, photoStore, retentionDays, nowMs);
+      } else {
+        await storage.deleteShareSession(session.id);
+      }
+    } catch (err) {
+      console.error("Failed to lazily purge expired share session:", err);
+    }
+    return true;
+  }
+
+  async function filterActiveShares(
+    storage: StorageAdapter,
+    photoStore: PhotoBlobStore | undefined,
+    sessions: ShareSessionRecord[],
+    retentionDays: number,
+    nowMs: number = Date.now()
+  ): Promise<ShareSessionRecord[]> {
+    const active: ShareSessionRecord[] = [];
+    const expired: ShareSessionRecord[] = [];
+    for (const session of sessions) {
+      if (isSessionExpired(session, retentionDays, nowMs)) {
+        expired.push(session);
+      } else {
+        active.push(session);
+      }
+    }
+    if (expired.length > 0) {
+      try {
+        if (storage.purgeExpiredSessions) {
+          await purgeExpiredSessions(storage, photoStore, retentionDays, nowMs);
+        } else {
+          for (const session of expired) {
+            await storage.deleteShareSession(session.id);
+          }
+        }
+      } catch (err) {
+        console.error("Failed to lazily purge expired share sessions:", err);
+      }
+    }
+    return active;
+  }
+
   async function authorizeShareSync(
     storage: StorageAdapter,
     sku: string,
     rawShareId: string | undefined,
-    rawDeviceId: string | undefined
+    rawDeviceId: string | undefined,
+    retentionDays: number = DEFAULT_SESSION_RETENTION_DAYS,
+    photoStore?: PhotoBlobStore
   ): Promise<
     | { ok: true; shareId: string; deviceId: string }
-    | { ok: false; status: 400 | 403 | 404; error: string }
+    | { ok: false; status: 400 | 403 | 404 | 410; error: string; expired?: boolean }
   > {
     const shareId = rawShareId?.trim().toUpperCase();
     const deviceId = rawDeviceId?.trim();
@@ -369,6 +475,15 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
         ok: false,
         status: 404,
         error: "Share session not found or has ended",
+      };
+    }
+
+    if (await expireSessionIfNeeded(storage, photoStore, session, retentionDays)) {
+      return {
+        ok: false,
+        status: 410,
+        error: "Share session has expired due to inactivity",
+        expired: true,
       };
     }
 
@@ -404,14 +519,21 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
     }
 
     const storage = c.get("storage");
+    const photoStore = c.get("photoStore");
+    const sessionRetentionDays = resolveSessionRetentionDays(c.env?.SESSION_RETENTION_DAYS);
     const auth = await authorizeShareSync(
       storage,
       sku,
       c.req.query("shareId"),
-      c.req.query("deviceId")
+      c.req.query("deviceId"),
+      sessionRetentionDays,
+      photoStore
     );
     if (!auth.ok) {
-      return c.json({ error: auth.error }, auth.status);
+      return c.json(
+        auth.expired ? { error: auth.error, expired: true, ended: true } : { error: auth.error },
+        auth.status
+      );
     }
 
     const changes = await storage.getNotesSince(sku, since, auth.shareId);
@@ -433,17 +555,27 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
     }
 
     const storage = c.get("storage");
+    const photoStore = c.get("photoStore");
+    const sessionRetentionDays = resolveSessionRetentionDays(c.env?.SESSION_RETENTION_DAYS);
     const auth = await authorizeShareSync(
       storage,
       body.sku,
       body.shareId,
-      body.deviceId
+      body.deviceId,
+      sessionRetentionDays,
+      photoStore
     );
     if (!auth.ok) {
-      return c.json({ error: auth.error }, auth.status);
+      return c.json(
+        auth.expired ? { error: auth.error, expired: true, ended: true } : { error: auth.error },
+        auth.status
+      );
     }
 
     const result = await storage.applyNoteChanges(body.sku, body.changes, auth.shareId);
+    if (body.changes.length > 0 && storage.touchShareSession) {
+      await storage.touchShareSession(auth.shareId, Date.now());
+    }
 
     return c.json({
       success: true,
@@ -472,7 +604,10 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
     }
 
     const storage = c.get("storage");
-    const activeShares = await storage.getActiveSharesForSku(sku);
+    const photoStore = c.get("photoStore");
+    const sessionRetentionDays = resolveSessionRetentionDays(c.env?.SESSION_RETENTION_DAYS);
+    const rawShares = await storage.getActiveSharesForSku(sku);
+    const activeShares = await filterActiveShares(storage, photoStore, rawShares, sessionRetentionDays);
 
     return c.json({
       sku,
@@ -499,7 +634,10 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
     }
 
     const storage = c.get("storage");
-    const activeShares = await storage.getActiveSharesForSku(body.sku);
+    const photoStore = c.get("photoStore");
+    const sessionRetentionDays = resolveSessionRetentionDays(c.env?.SESSION_RETENTION_DAYS);
+    const rawShares = await storage.getActiveSharesForSku(body.sku);
+    const activeShares = await filterActiveShares(storage, photoStore, rawShares, sessionRetentionDays);
 
     // If active share exists and user did not specify force, warn user
     if (activeShares.length > 0 && !body.force) {
@@ -522,7 +660,7 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
         // Same admin already created a share, return existing session
         return c.json({
           success: true,
-          session: existing,
+          session: withSessionExpiry(existing, sessionRetentionDays),
           isExisting: true,
         });
       }
@@ -549,7 +687,7 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
 
     return c.json({
       success: true,
-      session,
+      session: withSessionExpiry(session, sessionRetentionDays),
     });
   });
 
@@ -563,17 +701,26 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
     }
 
     const storage = c.get("storage");
+    const photoStore = c.get("photoStore");
+    const sessionRetentionDays = resolveSessionRetentionDays(c.env?.SESSION_RETENTION_DAYS);
     const session = await storage.getShareSession(shareId);
 
     if (!session) {
       return c.json({ error: "Share session not found or has ended", ended: true }, 404);
     }
 
+    if (await expireSessionIfNeeded(storage, photoStore, session, sessionRetentionDays)) {
+      return c.json(
+        { error: "Share session has expired due to inactivity", expired: true, ended: true },
+        410
+      );
+    }
+
     const participant = deviceId ? session.participants.find((p) => p.deviceId === deviceId) : undefined;
 
     return c.json({
       success: true,
-      session,
+      session: withSessionExpiry(session, sessionRetentionDays),
       isParticipant: Boolean(participant),
       role: participant?.role,
     });
@@ -593,6 +740,8 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
     }
 
     const storage = c.get("storage");
+    const photoStore = c.get("photoStore");
+    const sessionRetentionDays = resolveSessionRetentionDays(c.env?.SESSION_RETENTION_DAYS);
     const targetShareId = body.shareId?.trim().toUpperCase();
 
     if (!targetShareId) {
@@ -604,6 +753,13 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
       return c.json({ error: "Share session not found or has ended" }, 404);
     }
 
+    if (await expireSessionIfNeeded(storage, photoStore, session, sessionRetentionDays)) {
+      return c.json(
+        { error: "Share session has expired due to inactivity", expired: true, ended: true },
+        410
+      );
+    }
+
     const updated = await storage.addParticipant(targetShareId, {
       deviceId: body.deviceId,
       refereeName: body.refereeName,
@@ -613,7 +769,7 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
 
     return c.json({
       success: true,
-      session: updated,
+      session: updated ? withSessionExpiry(updated, sessionRetentionDays) : null,
     });
   });
 
@@ -631,10 +787,21 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
     }
 
     const storage = c.get("storage");
+    const photoStore = c.get("photoStore");
+    const sessionRetentionDays = resolveSessionRetentionDays(c.env?.SESSION_RETENTION_DAYS);
     let targetShareId = body.shareId?.trim().toUpperCase();
 
-    if (!targetShareId && body.sku) {
-      const active = await storage.getActiveSharesForSku(body.sku);
+    if (targetShareId) {
+      const existing = await storage.getShareSession(targetShareId);
+      if (existing && (await expireSessionIfNeeded(storage, photoStore, existing, sessionRetentionDays))) {
+        return c.json(
+          { error: "Share session has expired due to inactivity", expired: true, ended: true },
+          410
+        );
+      }
+    } else if (body.sku) {
+      const rawActive = await storage.getActiveSharesForSku(body.sku);
+      const active = await filterActiveShares(storage, photoStore, rawActive, sessionRetentionDays);
       const memberSession = active.find(
         (s) => s.adminDeviceId === body.deviceId || s.participants.some((p) => p.deviceId === body.deviceId)
       );
@@ -654,9 +821,13 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
         body.refereeName.trim(),
         targetShareId
       )
-    ).filter(
-      (s) => s.adminDeviceId === body.deviceId || s.participants.some((p) => p.deviceId === body.deviceId)
-    );
+    )
+      .filter(
+        (s) =>
+          !isSessionExpired(s, sessionRetentionDays) &&
+          (s.adminDeviceId === body.deviceId || s.participants.some((p) => p.deviceId === body.deviceId))
+      )
+      .map((s) => withSessionExpiry(s, sessionRetentionDays));
 
     return c.json({
       success: true,
@@ -678,7 +849,16 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
 
     const storage = c.get("storage");
     const photoStore = c.get("photoStore");
+    const sessionRetentionDays = resolveSessionRetentionDays(c.env?.SESSION_RETENTION_DAYS);
     try {
+      const existing = await storage.getShareSession(body.shareId);
+      if (existing && (await expireSessionIfNeeded(storage, photoStore, existing, sessionRetentionDays))) {
+        return c.json({
+          success: true,
+          deleted: true,
+          remainingCount: 0,
+        });
+      }
       const result = await storage.removeParticipant(body.shareId, body.deviceId);
       if (result.deleted && result.deletedPhotoKeys?.length && photoStore) {
         try {
@@ -719,10 +899,19 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
     }
 
     const storage = c.get("storage");
+    const photoStore = c.get("photoStore");
+    const sessionRetentionDays = resolveSessionRetentionDays(c.env?.SESSION_RETENTION_DAYS);
     const session = await storage.getShareSession(body.shareId);
 
     if (!session) {
       return c.json({ error: "Share session not found" }, 404);
+    }
+
+    if (await expireSessionIfNeeded(storage, photoStore, session, sessionRetentionDays)) {
+      return c.json(
+        { error: "Share session has expired due to inactivity", expired: true, ended: true },
+        410
+      );
     }
 
     if (session.adminDeviceId !== body.adminDeviceId) {
@@ -737,7 +926,7 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
       const result = await storage.removeParticipant(body.shareId, body.targetDeviceId);
       return c.json({
         success: true,
-        session: result.session,
+        session: result.session ? withSessionExpiry(result.session, sessionRetentionDays) : null,
       });
     } catch (e: any) {
       return c.json({ error: e?.message || "Failed to remove participant" }, 500);
@@ -767,9 +956,20 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
       return c.json({ error: "Invalid photo or note identifier" }, 400);
     }
 
-    const auth = await authorizeShareSync(storage, sku, shareId, deviceId);
+    const sessionRetentionDays = resolveSessionRetentionDays(c.env?.SESSION_RETENTION_DAYS);
+    const auth = await authorizeShareSync(
+      storage,
+      sku,
+      shareId,
+      deviceId,
+      sessionRetentionDays,
+      photoStore
+    );
     if (!auth.ok) {
-      return c.json({ error: auth.error }, auth.status);
+      return c.json(
+        auth.expired ? { error: auth.error, expired: true, ended: true } : { error: auth.error },
+        auth.status
+      );
     }
 
     const contentLengthHeader = c.req.header("content-length");
@@ -848,6 +1048,9 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
         createdAt,
         objectKey,
       });
+      if (storage.touchShareSession) {
+        await storage.touchShareSession(auth.shareId, Date.now());
+      }
     } catch (err: any) {
       console.error("Failed to save incident photo:", err);
       return c.json({ error: "Failed to store photo" }, 500);
@@ -880,9 +1083,20 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
       return c.json({ error: "Missing or invalid photo id or sku" }, 400);
     }
 
-    const auth = await authorizeShareSync(storage, sku, shareId, deviceId);
+    const sessionRetentionDays = resolveSessionRetentionDays(c.env?.SESSION_RETENTION_DAYS);
+    const auth = await authorizeShareSync(
+      storage,
+      sku,
+      shareId,
+      deviceId,
+      sessionRetentionDays,
+      photoStore
+    );
     if (!auth.ok) {
-      return c.json({ error: auth.error }, auth.status);
+      return c.json(
+        auth.expired ? { error: auth.error, expired: true, ended: true } : { error: auth.error },
+        auth.status
+      );
     }
 
     const meta = await storage.getPhotoMeta(id);
@@ -947,9 +1161,20 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
       return c.json({ error: "Missing or invalid photo id or sku" }, 400);
     }
 
-    const auth = await authorizeShareSync(storage, sku, shareId, deviceId);
+    const sessionRetentionDays = resolveSessionRetentionDays(c.env?.SESSION_RETENTION_DAYS);
+    const auth = await authorizeShareSync(
+      storage,
+      sku,
+      shareId,
+      deviceId,
+      sessionRetentionDays,
+      photoStore
+    );
     if (!auth.ok) {
-      return c.json({ error: auth.error }, auth.status);
+      return c.json(
+        auth.expired ? { error: auth.error, expired: true, ended: true } : { error: auth.error },
+        auth.status
+      );
     }
 
     const meta = await storage.getPhotoMeta(id);
@@ -965,6 +1190,9 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
 
     await photoStore.delete([meta.objectKey]);
     await storage.deletePhotoMeta(id);
+    if (storage.touchShareSession) {
+      await storage.touchShareSession(auth.shareId, Date.now());
+    }
 
     return c.json({ success: true, deleted: true });
   });

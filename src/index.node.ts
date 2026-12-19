@@ -1,5 +1,11 @@
 import { serve } from "@hono/node-server";
-import { createSyncApp, purgeExpiredPhotos, resolvePhotoRetentionDays } from "./core/app.js";
+import {
+  createSyncApp,
+  purgeExpiredPhotos,
+  purgeExpiredSessions,
+  resolvePhotoRetentionDays,
+  resolveSessionRetentionDays,
+} from "./core/app.js";
 import { resolveServerName, SERVER_VERSION } from "./core/version.js";
 import { LocalSqliteAdapter } from "./adapters/local-sqlite.js";
 import dotenv from "dotenv";
@@ -10,23 +16,30 @@ const port = parseInt(process.env.PORT || "8080", 10);
 const dbPath = process.env.DB_PATH || "roboref.sqlite";
 const serverName = resolveServerName(process.env.SERVER_NAME);
 const retentionDays = resolvePhotoRetentionDays(process.env.PHOTO_RETENTION_DAYS);
+const sessionRetentionDays = resolveSessionRetentionDays(process.env.SESSION_RETENTION_DAYS);
 
 const storage = new LocalSqliteAdapter(dbPath);
 await storage.init();
 
-// Purge expired photos on startup and once daily
-const runPhotoPurge = async () => {
+// Purge expired sessions and photos on startup and once daily
+const runDailyPurge = async () => {
   try {
+    const sessionResult = await purgeExpiredSessions(storage, storage, sessionRetentionDays);
+    if (sessionResult.purgedSessions > 0) {
+      console.log(
+        `[${serverName}] Closed ${sessionResult.purgedSessions} inactive share session(s) older than ${sessionRetentionDays} days (removed ${sessionResult.purgedPhotos} associated photo(s)).`
+      );
+    }
     const { purgedCount } = await purgeExpiredPhotos(storage, storage, retentionDays);
     if (purgedCount > 0) {
       console.log(`[${serverName}] Purged ${purgedCount} expired photo(s) older than ${retentionDays} days.`);
     }
   } catch (err) {
-    console.error(`[${serverName}] Photo purge failed:`, err);
+    console.error(`[${serverName}] Daily purge failed:`, err);
   }
 };
-await runPhotoPurge();
-const purgeTimer = setInterval(runPhotoPurge, 24 * 60 * 60 * 1000);
+await runDailyPurge();
+const purgeTimer = setInterval(runDailyPurge, 24 * 60 * 60 * 1000);
 purgeTimer.unref?.();
 
 const app = createSyncApp(storage, storage);

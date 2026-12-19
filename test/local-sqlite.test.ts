@@ -348,4 +348,142 @@ describe("LocalSqliteAdapter", () => {
     const cols = db.prepare("PRAGMA table_info(notes)").all() as { name: string }[];
     assert.ok(cols.some((c) => c.name === "shareId"));
   });
+
+  it("should touch session activity and purge only expired sessions with their notes and photos", async () => {
+    const adapter = new LocalSqliteAdapter(":memory:");
+    await adapter.init();
+
+    const sku = "RE-VRC-26-2000";
+    const oldTs = 1000;
+    const cutoffTs = 5000;
+    const activeTs = 6000;
+
+    await adapter.createShareSession({
+      id: "EXP_S1",
+      sku,
+      adminDeviceId: "dev-exp",
+      adminRefereeName: "Expired Admin",
+      createdAt: oldTs,
+      updatedAt: oldTs,
+      participants: [{ deviceId: "dev-exp", refereeName: "Expired Admin", role: "admin", joinedAt: oldTs }],
+    });
+    await adapter.createShareSession({
+      id: "ACT_S2",
+      sku,
+      adminDeviceId: "dev-act",
+      adminRefereeName: "Active Admin",
+      createdAt: oldTs,
+      updatedAt: oldTs,
+      participants: [{ deviceId: "dev-act", refereeName: "Active Admin", role: "admin", joinedAt: oldTs }],
+    });
+
+    // touchShareSession bumps ACT_S2 forward monotonically and ignores older timestamps
+    await adapter.touchShareSession("ACT_S2", activeTs);
+    await adapter.touchShareSession("ACT_S2", 2000);
+    assert.strictEqual((await adapter.getShareSession("ACT_S2"))?.updatedAt, activeTs);
+
+    await adapter.applyNoteChanges(
+      sku,
+      [
+        {
+          id: "exp-note",
+          sku,
+          teamNumber: "100A",
+          ruleCodes: ["G1"],
+          severity: "minor",
+          notes: "Should be purged",
+          refereeName: "Expired Admin",
+          deviceId: "dev-exp",
+          createdAt: oldTs,
+          updatedAt: oldTs,
+          isDeleted: false,
+          version: 0,
+        },
+      ],
+      "EXP_S1"
+    );
+    await adapter.applyNoteChanges(
+      sku,
+      [
+        {
+          id: "act-note",
+          sku,
+          teamNumber: "200B",
+          ruleCodes: ["G2"],
+          severity: "major",
+          notes: "Must remain",
+          refereeName: "Active Admin",
+          deviceId: "dev-act",
+          createdAt: activeTs,
+          updatedAt: activeTs,
+          isDeleted: false,
+          version: 0,
+        },
+      ],
+      "ACT_S2"
+    );
+
+    await adapter.put("photos/EXP_S1/p1.jpg", new Uint8Array([1, 2, 3]), "image/jpeg");
+    await adapter.savePhotoMeta({
+      id: "p1",
+      noteId: "exp-note",
+      sku,
+      shareId: "EXP_S1",
+      deviceId: "dev-exp",
+      mimeType: "image/jpeg",
+      sizeBytes: 3,
+      createdAt: oldTs,
+      objectKey: "photos/EXP_S1/p1.jpg",
+    });
+    await adapter.put("photos/ACT_S2/p2.jpg", new Uint8Array([4, 5, 6]), "image/jpeg");
+    await adapter.savePhotoMeta({
+      id: "p2",
+      noteId: "act-note",
+      sku,
+      shareId: "ACT_S2",
+      deviceId: "dev-act",
+      mimeType: "image/jpeg",
+      sizeBytes: 3,
+      createdAt: activeTs,
+      objectKey: "photos/ACT_S2/p2.jpg",
+    });
+
+    const result = await adapter.purgeExpiredSessions(cutoffTs);
+    assert.deepStrictEqual(result.purgedSessionIds, ["EXP_S1"]);
+    assert.deepStrictEqual(result.deletedPhotoKeys, ["photos/EXP_S1/p1.jpg"]);
+
+    assert.strictEqual(await adapter.getShareSession("EXP_S1"), null);
+    assert.ok(await adapter.getShareSession("ACT_S2"));
+    assert.strictEqual((await adapter.getNotesSince(sku, 0, "EXP_S1")).length, 0);
+    assert.strictEqual((await adapter.getNotesSince(sku, 0, "ACT_S2")).length, 1);
+    assert.strictEqual(await adapter.get("photos/EXP_S1/p1.jpg"), null);
+    assert.ok(await adapter.get("photos/ACT_S2/p2.jpg"));
+  });
+
+  it("should rollback transaction if purgeExpiredSessions fails mid-purge", async () => {
+    const adapter = new LocalSqliteAdapter(":memory:");
+    await adapter.init();
+    await adapter.createShareSession({
+      id: "EXP_RB",
+      sku: "RE-VRC-26-3000",
+      adminDeviceId: "dev-1",
+      adminRefereeName: "Ref 1",
+      createdAt: 1000,
+      updatedAt: 1000,
+      participants: [{ deviceId: "dev-1", refereeName: "Ref 1", role: "admin", joinedAt: 1000 }],
+    });
+
+    const db = (adapter as any).db;
+    const originalExec = db.exec.bind(db);
+    db.exec = (sql: string) => {
+      if (sql.includes("COMMIT")) {
+        throw new Error("Simulated COMMIT failure");
+      }
+      return originalExec(sql);
+    };
+
+    await assert.rejects(() => adapter.purgeExpiredSessions(5000), { message: "Simulated COMMIT failure" });
+    db.exec = originalExec;
+    assert.ok(await adapter.getShareSession("EXP_RB"));
+  });
 });

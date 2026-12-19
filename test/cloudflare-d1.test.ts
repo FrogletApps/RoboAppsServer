@@ -185,3 +185,87 @@ describe("CloudflareD1Adapter - updateParticipantName escaping test", () => {
     assert.strictEqual(preparedQueries[0].params[1], '%"deviceId":"dev\\%123"%');
   });
 });
+
+describe("CloudflareD1Adapter - touchShareSession and purgeExpiredSessions", () => {
+  it("should update share session updatedAt monotonically with touchShareSession", async () => {
+    const runs: { query: string; params: any[] }[] = [];
+    const mockDb = {
+      prepare(query: string) {
+        const boundParams: any[] = [];
+        return {
+          bind(...params: any[]) {
+            boundParams.push(...params);
+            return this;
+          },
+          async run() {
+            runs.push({ query, params: [...boundParams] });
+            return { success: true };
+          },
+        };
+      },
+    };
+
+    const adapter = new CloudflareD1Adapter(mockDb as any);
+    await adapter.touchShareSession("ABC123", 123456);
+
+    assert.strictEqual(runs.length, 1);
+    assert.ok(runs[0].query.includes("UPDATE share_sessions SET updatedAt = ? WHERE id = ? AND updatedAt < ?"));
+    assert.deepStrictEqual(runs[0].params, [123456, "ABC123", 123456]);
+  });
+
+  it("should collect photo keys and batch-delete expired sessions, notes, and photo metadata", async () => {
+    const batchCalls: any[][] = [];
+    const mockDb = {
+      prepare(query: string) {
+        const boundParams: any[] = [];
+        return {
+          _query: query,
+          _params: boundParams,
+          bind(...params: any[]) {
+            boundParams.push(...params);
+            return this;
+          },
+          async all<T = any>(): Promise<{ results: T[] }> {
+            if (query.includes("SELECT id, sku FROM share_sessions")) {
+              return {
+                results: [
+                  { id: "OLD111", sku: "RE-VRC-26-1000" },
+                  { id: "OLD222", sku: "RE-VRC-26-2000" },
+                ] as T[],
+              };
+            }
+            if (query.includes("SELECT objectKey FROM note_photos")) {
+              const sid = boundParams[0];
+              if (sid === "OLD111") {
+                return { results: [{ objectKey: "photos/OLD111/a.jpg" }] as T[] };
+              }
+              return { results: [] as T[] };
+            }
+            return { results: [] };
+          },
+          async run() {
+            return { success: true };
+          },
+        };
+      },
+      async batch(statements: any[]) {
+        batchCalls.push(statements);
+        return statements.map(() => ({ success: true }));
+      },
+    };
+
+    const adapter = new CloudflareD1Adapter(mockDb as any);
+    const result = await adapter.purgeExpiredSessions(5000);
+
+    assert.deepStrictEqual(result.purgedSessionIds, ["OLD111", "OLD222"]);
+    assert.deepStrictEqual(result.deletedPhotoKeys, ["photos/OLD111/a.jpg"]);
+    assert.strictEqual(batchCalls.length, 2);
+    assert.strictEqual(batchCalls[0].length, 3);
+    assert.ok(batchCalls[0][0]._query.includes("DELETE FROM share_sessions"));
+    assert.ok(batchCalls[0][1]._query.includes("DELETE FROM notes"));
+    assert.ok(batchCalls[0][2]._query.includes("DELETE FROM note_photos"));
+    assert.deepStrictEqual(batchCalls[0][0]._params, ["OLD111"]);
+    assert.deepStrictEqual(batchCalls[0][1]._params, ["OLD111", "RE-VRC-26-1000", "RE-VRC-26-1000", "OLD111"]);
+    assert.deepStrictEqual(batchCalls[0][2]._params, ["OLD111"]);
+  });
+});

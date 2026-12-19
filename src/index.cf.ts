@@ -1,4 +1,10 @@
-import { createSyncApp, purgeExpiredPhotos, resolvePhotoRetentionDays } from "./core/app.js";
+import {
+  createSyncApp,
+  purgeExpiredPhotos,
+  purgeExpiredSessions,
+  resolvePhotoRetentionDays,
+  resolveSessionRetentionDays,
+} from "./core/app.js";
 import { CloudflareD1Adapter } from "./adapters/cloudflare-d1.js";
 import { R2PhotoBlobStore } from "./adapters/photo-stores.js";
 import type { D1Database, R2Bucket, ScheduledController } from "@cloudflare/workers-types";
@@ -9,6 +15,7 @@ export interface Env {
   ENVIRONMENT: string;
   SERVER_NAME?: string;
   PHOTO_RETENTION_DAYS?: string;
+  SESSION_RETENTION_DAYS?: string;
   VEX_EVENTS_TOKEN?: string;
   VEX_API_KEY?: string;
   ALLOWED_ORIGINS?: string;
@@ -49,6 +56,11 @@ export default {
       (async () => {
         if (!env.DB) return;
         await storage.init();
+        const sessionRetentionDays = resolveSessionRetentionDays(env.SESSION_RETENTION_DAYS);
+        const sessionResult = await purgeExpiredSessions(storage, photoStore, sessionRetentionDays);
+        console.log(
+          `[Scheduled Purge] Closed ${sessionResult.purgedSessions} inactive share session(s) older than ${sessionRetentionDays} days (removed ${sessionResult.purgedPhotos} associated photo(s)).`
+        );
         const retentionDays = resolvePhotoRetentionDays(env.PHOTO_RETENTION_DAYS);
         const result = await purgeExpiredPhotos(storage, photoStore, retentionDays);
         console.log(

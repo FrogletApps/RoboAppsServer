@@ -1,7 +1,15 @@
 import { describe, it } from "node:test";
 import assert from "node:assert";
-import { createSyncApp } from "../src/core/app.js";
-import type { StorageAdapter, ShareSessionRecord, ShareParticipant, IncidentNoteRecord, EventRecord } from "../src/core/types.js";
+import { createSyncApp, purgeExpiredSessions, resolveSessionRetentionDays } from "../src/core/app.js";
+import { LocalSqliteAdapter } from "../src/adapters/local-sqlite.js";
+import {
+  DEFAULT_SESSION_RETENTION_DAYS,
+  type StorageAdapter,
+  type ShareSessionRecord,
+  type ShareParticipant,
+  type IncidentNoteRecord,
+  type EventRecord,
+} from "../src/core/types.js";
 
 class MockShareStorageAdapter implements StorageAdapter {
   public notes: IncidentNoteRecord[] = [];
@@ -744,5 +752,196 @@ describe("Secure Share Server Endpoints", () => {
     assert.strictEqual(errRes2.status, 500);
     const errJson2 = await errRes2.json();
     assert.strictEqual(errJson2.error, "Failed to remove participant");
+  });
+
+  it("resolveSessionRetentionDays defaults to 30 and parses valid positive integers", () => {
+    assert.strictEqual(DEFAULT_SESSION_RETENTION_DAYS, 30);
+    assert.strictEqual(resolveSessionRetentionDays(undefined), 30);
+    assert.strictEqual(resolveSessionRetentionDays(""), 30);
+    assert.strictEqual(resolveSessionRetentionDays("0"), 30);
+    assert.strictEqual(resolveSessionRetentionDays("-5"), 30);
+    assert.strictEqual(resolveSessionRetentionDays("abc"), 30);
+    assert.strictEqual(resolveSessionRetentionDays("14"), 14);
+  });
+
+  it("returns expiresAt on share session responses and expires inactive sessions cleanly", async () => {
+    const storage = new LocalSqliteAdapter(":memory:");
+    await storage.init();
+    const app = createSyncApp(storage, storage);
+
+    const sku = "RE-VRC-26-7777";
+    const createRes = await app.request("/api/share/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sku,
+        adminDeviceId: "dev-alice",
+        adminRefereeName: "Alice",
+      }),
+    });
+    assert.strictEqual(createRes.status, 200);
+    const { session } = await createRes.json();
+    assert.strictEqual(
+      session.expiresAt,
+      session.updatedAt + DEFAULT_SESSION_RETENTION_DAYS * 24 * 60 * 60 * 1000
+    );
+
+    // Seed an expired session on the same SKU
+    const expiredId = "OLDEXP";
+    const thirtyOneDaysAgo = Date.now() - 31 * 24 * 60 * 60 * 1000;
+    await storage.createShareSession({
+      id: expiredId,
+      sku: "RE-VRC-26-8888",
+      adminDeviceId: "dev-old",
+      adminRefereeName: "Old Host",
+      createdAt: thirtyOneDaysAgo,
+      updatedAt: thirtyOneDaysAgo,
+      participants: [{ deviceId: "dev-old", refereeName: "Old Host", role: "admin", joinedAt: thirtyOneDaysAgo }],
+    });
+    await storage.applyNoteChanges(
+      "RE-VRC-26-8888",
+      [
+        {
+          id: "old-note-1",
+          sku: "RE-VRC-26-8888",
+          teamNumber: "100A",
+          ruleCodes: ["G1"],
+          severity: "minor",
+          notes: "Old note",
+          refereeName: "Old Host",
+          deviceId: "dev-old",
+          createdAt: thirtyOneDaysAgo,
+          updatedAt: thirtyOneDaysAgo,
+          isDeleted: false,
+          version: 0,
+        },
+      ],
+      expiredId
+    );
+    await storage.put(`photos/${expiredId}/p1.jpg`, new Uint8Array([0xff, 0xd8, 0xff]), "image/jpeg");
+    await storage.savePhotoMeta({
+      id: "p1",
+      noteId: "old-note-1",
+      sku: "RE-VRC-26-8888",
+      shareId: expiredId,
+      deviceId: "dev-old",
+      mimeType: "image/jpeg",
+      sizeBytes: 3,
+      createdAt: thirtyOneDaysAgo,
+      objectKey: `photos/${expiredId}/p1.jpg`,
+    });
+
+    // Status on expired session returns 410 and lazily purges it + notes + photo blobs
+    const statusRes = await app.request(`/api/share/status?shareId=${expiredId}&deviceId=dev-old`);
+    assert.strictEqual(statusRes.status, 410);
+    const statusJson = await statusRes.json();
+    assert.strictEqual(statusJson.expired, true);
+    assert.strictEqual(statusJson.ended, true);
+    assert.strictEqual(await storage.getShareSession(expiredId), null);
+    assert.strictEqual((await storage.getNotesSince("RE-VRC-26-8888", 0, expiredId)).length, 0);
+    assert.strictEqual(await storage.get(`photos/${expiredId}/p1.jpg`), null);
+
+    // Seed another expired session and verify /api/share/check excludes it & /api/share/create does not 409
+    const expiredId2 = "OLDEX2";
+    await storage.createShareSession({
+      id: expiredId2,
+      sku: "RE-VRC-26-9999",
+      adminDeviceId: "dev-old-2",
+      adminRefereeName: "Old Host 2",
+      createdAt: thirtyOneDaysAgo,
+      updatedAt: thirtyOneDaysAgo,
+      participants: [{ deviceId: "dev-old-2", refereeName: "Old Host 2", role: "admin", joinedAt: thirtyOneDaysAgo }],
+    });
+    const checkRes = await app.request("/api/share/check?sku=RE-VRC-26-9999");
+    assert.strictEqual(checkRes.status, 200);
+    assert.deepStrictEqual((await checkRes.json()).activeShares, []);
+
+    const createFreshRes = await app.request("/api/share/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sku: "RE-VRC-26-9999",
+        adminDeviceId: "dev-new",
+        adminRefereeName: "New Host",
+      }),
+    });
+    assert.strictEqual(createFreshRes.status, 200);
+
+    // Seed expired session and verify join returns 410 and leave returns clean deleted success
+    const expiredId3 = "OLDEX3";
+    await storage.createShareSession({
+      id: expiredId3,
+      sku: "RE-VRC-26-5555",
+      adminDeviceId: "dev-old-3",
+      adminRefereeName: "Old Host 3",
+      createdAt: thirtyOneDaysAgo,
+      updatedAt: thirtyOneDaysAgo,
+      participants: [{ deviceId: "dev-old-3", refereeName: "Old Host 3", role: "admin", joinedAt: thirtyOneDaysAgo }],
+    });
+    const joinExpiredRes = await app.request("/api/share/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: expiredId3,
+        deviceId: "dev-peer",
+        refereeName: "Peer",
+      }),
+    });
+    assert.strictEqual(joinExpiredRes.status, 410);
+    const joinExpiredJson = await joinExpiredRes.json();
+    assert.strictEqual(joinExpiredJson.expired, true);
+    assert.strictEqual(joinExpiredJson.ended, true);
+
+    const expiredId4 = "OLDEX4";
+    await storage.createShareSession({
+      id: expiredId4,
+      sku: "RE-VRC-26-4444",
+      adminDeviceId: "dev-old-4",
+      adminRefereeName: "Old Host 4",
+      createdAt: thirtyOneDaysAgo,
+      updatedAt: thirtyOneDaysAgo,
+      participants: [{ deviceId: "dev-old-4", refereeName: "Old Host 4", role: "admin", joinedAt: thirtyOneDaysAgo }],
+    });
+    const leaveExpiredRes = await app.request("/api/share/leave", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ shareId: expiredId4, deviceId: "dev-old-4" }),
+    });
+    assert.strictEqual(leaveExpiredRes.status, 200);
+    const leaveExpiredJson = await leaveExpiredRes.json();
+    assert.strictEqual(leaveExpiredJson.success, true);
+    assert.strictEqual(leaveExpiredJson.deleted, true);
+
+    // Verify scheduled purgeExpiredSessions helper purges expired sessions and preserves active ones
+    const expiredId5 = "OLDEX5";
+    await storage.createShareSession({
+      id: expiredId5,
+      sku: "RE-VRC-26-3333",
+      adminDeviceId: "dev-old-5",
+      adminRefereeName: "Old Host 5",
+      createdAt: thirtyOneDaysAgo,
+      updatedAt: thirtyOneDaysAgo,
+      participants: [{ deviceId: "dev-old-5", refereeName: "Old Host 5", role: "admin", joinedAt: thirtyOneDaysAgo }],
+    });
+    await storage.put(`photos/${expiredId5}/p5.jpg`, new Uint8Array([0xff, 0xd8, 0xff]), "image/jpeg");
+    await storage.savePhotoMeta({
+      id: "p5",
+      noteId: "n5",
+      sku: "RE-VRC-26-3333",
+      shareId: expiredId5,
+      deviceId: "dev-old-5",
+      mimeType: "image/jpeg",
+      sizeBytes: 3,
+      createdAt: thirtyOneDaysAgo,
+      objectKey: `photos/${expiredId5}/p5.jpg`,
+    });
+
+    const purgeResult = await purgeExpiredSessions(storage, storage, 30);
+    assert.strictEqual(purgeResult.purgedSessions, 1);
+    assert.deepStrictEqual(purgeResult.purgedSessionIds, [expiredId5]);
+    assert.strictEqual(purgeResult.purgedPhotos, 1);
+    assert.ok(await storage.getShareSession(session.id));
+    assert.strictEqual(await storage.getShareSession(expiredId5), null);
+    assert.strictEqual(await storage.get(`photos/${expiredId5}/p5.jpg`), null);
   });
 });

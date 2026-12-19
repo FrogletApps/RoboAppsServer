@@ -5,6 +5,7 @@ import {
   type EventRecord,
   type IncidentNoteRecord,
   type NotePhotoMeta,
+  type PurgeExpiredSessionsResult,
   type ShareSessionRecord,
   type ShareParticipant,
 } from "../core/types.js";
@@ -144,6 +145,9 @@ export class CloudflareD1Adapter implements StorageAdapter {
         .run();
       await this.db
         .prepare("CREATE INDEX IF NOT EXISTS idx_note_photos_created ON note_photos (createdAt)")
+        .run();
+      await this.db
+        .prepare("CREATE INDEX IF NOT EXISTS idx_share_sessions_updated ON share_sessions (updatedAt)")
         .run();
 
       this.initialized = true;
@@ -473,6 +477,52 @@ export class CloudflareD1Adapter implements StorageAdapter {
 
   async deleteShareSession(shareId: string): Promise<void> {
     await this.db.prepare("DELETE FROM share_sessions WHERE id = ?").bind(shareId).run();
+  }
+
+  async touchShareSession(shareId: string, updatedAt: number = Date.now()): Promise<void> {
+    await this.db
+      .prepare("UPDATE share_sessions SET updatedAt = ? WHERE id = ? AND updatedAt < ?")
+      .bind(updatedAt, shareId, updatedAt)
+      .run();
+  }
+
+  async purgeExpiredSessions(cutoffTimestampMs: number): Promise<PurgeExpiredSessionsResult> {
+    const { results } = await this.db
+      .prepare("SELECT id, sku FROM share_sessions WHERE updatedAt < ?")
+      .bind(cutoffTimestampMs)
+      .all<{ id: string; sku: string }>();
+    const expiredSessions = results || [];
+    if (expiredSessions.length === 0) {
+      return { purgedSessionIds: [], deletedPhotoKeys: [] };
+    }
+
+    const purgedSessionIds: string[] = [];
+    const deletedPhotoKeys: string[] = [];
+
+    for (const { id, sku } of expiredSessions) {
+      const { results: photoRows } = await this.db
+        .prepare("SELECT objectKey FROM note_photos WHERE shareId = ?")
+        .bind(id)
+        .all<{ objectKey: string }>();
+      for (const row of photoRows || []) {
+        if (row.objectKey) {
+          deletedPhotoKeys.push(row.objectKey);
+        }
+      }
+
+      await this.db.batch([
+        this.db.prepare("DELETE FROM share_sessions WHERE id = ?").bind(id),
+        this.db
+          .prepare(
+            "DELETE FROM notes WHERE shareId = ? OR (sku = ? AND shareId IS NULL AND NOT EXISTS (SELECT 1 FROM share_sessions WHERE sku = ? AND id != ?))"
+          )
+          .bind(id, sku, sku, id),
+        this.db.prepare("DELETE FROM note_photos WHERE shareId = ?").bind(id),
+      ]);
+      purgedSessionIds.push(id);
+    }
+
+    return { purgedSessionIds, deletedPhotoKeys };
   }
 
   async purgeSkuNotes(sku: string): Promise<void> {

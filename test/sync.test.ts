@@ -90,6 +90,12 @@ class MockStorageAdapter implements StorageAdapter {
   async deleteShareSession(shareId: string): Promise<void> {
     this.shareSessions = this.shareSessions.filter((s) => s.id !== shareId);
   }
+  async touchShareSession(shareId: string, updatedAt: number = Date.now()): Promise<void> {
+    const s = this.shareSessions.find((sess) => sess.id === shareId);
+    if (s && s.updatedAt < updatedAt) {
+      s.updatedAt = updatedAt;
+    }
+  }
   async purgeSkuNotes(sku: string): Promise<void> {
     this.notes = this.notes.filter((n) => n.sku !== sku);
   }
@@ -98,22 +104,23 @@ class MockStorageAdapter implements StorageAdapter {
 
 function seedSession(
   storage: MockStorageAdapter,
-  opts: { id: string; sku: string; adminDeviceId: string; memberDeviceIds?: string[] }
+  opts: { id: string; sku: string; adminDeviceId: string; memberDeviceIds?: string[]; updatedAt?: number }
 ) {
+  const now = opts.updatedAt ?? Date.now();
   storage.shareSessions.push({
     id: opts.id,
     sku: opts.sku,
     adminDeviceId: opts.adminDeviceId,
     adminRefereeName: "Head Referee",
-    createdAt: 1000,
-    updatedAt: 1000,
+    createdAt: now,
+    updatedAt: now,
     participants: [
-      { deviceId: opts.adminDeviceId, refereeName: "Head Referee", role: "admin", joinedAt: 1000 },
+      { deviceId: opts.adminDeviceId, refereeName: "Head Referee", role: "admin", joinedAt: now },
       ...(opts.memberDeviceIds ?? []).map((deviceId) => ({
         deviceId,
         refereeName: `Member ${deviceId}`,
         role: "member",
-        joinedAt: 1100,
+        joinedAt: now,
       })),
     ],
   });
@@ -568,6 +575,88 @@ describe("Sync Server Endpoints", () => {
       const pullAJson = await pullA.json();
       assert.strictEqual(pullAJson.changes.length, 1);
       assert.strictEqual(pullAJson.changes[0].notes, "Alice private ruling");
+    });
+
+    it("touches session updatedAt on note push but not on passive pull, and returns 410 for expired sessions", async () => {
+      const storage = new MockStorageAdapter();
+      const tenDaysAgo = Date.now() - 10 * 24 * 60 * 60 * 1000;
+      const thirtyOneDaysAgo = Date.now() - 31 * 24 * 60 * 60 * 1000;
+      seedSession(storage, {
+        id: "ACT001",
+        sku: "RE-VRC-23-1234",
+        adminDeviceId: "dev-1",
+        updatedAt: tenDaysAgo,
+      });
+      seedSession(storage, {
+        id: "EXP001",
+        sku: "RE-VRC-23-1234",
+        adminDeviceId: "dev-1",
+        updatedAt: thirtyOneDaysAgo,
+      });
+      const app = createSyncApp(storage);
+
+      // Passive pull does not refresh updatedAt
+      const pullActive = await app.request("/api/sync/pull?sku=RE-VRC-23-1234&since=0&shareId=ACT001&deviceId=dev-1");
+      assert.strictEqual(pullActive.status, 200);
+      assert.strictEqual(storage.shareSessions[0].updatedAt, tenDaysAgo);
+
+      // Non-empty push refreshes updatedAt
+      const pushActive = await app.request("/api/sync/push", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sku: "RE-VRC-23-1234",
+          shareId: "ACT001",
+          deviceId: "dev-1",
+          changes: [
+            {
+              id: "note-touch-1",
+              sku: "RE-VRC-23-1234",
+              teamNumber: "1234A",
+              ruleCodes: ["G1"],
+              severity: "minor",
+              notes: "Touches activity",
+              refereeName: "Head Referee",
+              deviceId: "dev-1",
+              createdAt: Date.now(),
+              updatedAt: Date.now(),
+              isDeleted: false,
+              version: 0,
+            },
+          ],
+        }),
+      });
+      assert.strictEqual(pushActive.status, 200);
+      assert.ok(storage.shareSessions[0].updatedAt > tenDaysAgo);
+
+      // Pull against expired session returns 410 { expired: true, ended: true }
+      const pullExpired = await app.request("/api/sync/pull?sku=RE-VRC-23-1234&since=0&shareId=EXP001&deviceId=dev-1");
+      assert.strictEqual(pullExpired.status, 410);
+      const pullExpiredJson = await pullExpired.json();
+      assert.strictEqual(pullExpiredJson.expired, true);
+      assert.strictEqual(pullExpiredJson.ended, true);
+
+      // Re-seed expired session and verify push also returns 410
+      seedSession(storage, {
+        id: "EXP002",
+        sku: "RE-VRC-23-1234",
+        adminDeviceId: "dev-1",
+        updatedAt: thirtyOneDaysAgo,
+      });
+      const pushExpired = await app.request("/api/sync/push", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sku: "RE-VRC-23-1234",
+          shareId: "EXP002",
+          deviceId: "dev-1",
+          changes: [],
+        }),
+      });
+      assert.strictEqual(pushExpired.status, 410);
+      const pushExpiredJson = await pushExpired.json();
+      assert.strictEqual(pushExpiredJson.expired, true);
+      assert.strictEqual(pushExpiredJson.ended, true);
     });
   });
 });
