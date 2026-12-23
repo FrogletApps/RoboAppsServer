@@ -347,6 +347,256 @@ describe("LocalSqliteAdapter", () => {
 
     const cols = db.prepare("PRAGMA table_info(notes)").all() as { name: string }[];
     assert.ok(cols.some((c) => c.name === "shareId"));
+    assert.ok(cols.some((c) => c.name === "photoIds"));
+    assert.ok(cols.some((c) => c.name === "reports"));
+    assert.ok(cols.some((c) => c.name === "forJudges"));
+  });
+
+  it("should persist and toggle forJudges flag and preserve it when omitted by legacy clients", async () => {
+    const adapter = new LocalSqliteAdapter(":memory:");
+    await adapter.init();
+
+    const sku = "RE-VRC-26-4001";
+    await adapter.applyNoteChanges(
+      sku,
+      [
+        {
+          id: "judge-note-1",
+          sku,
+          teamNumber: "1114A",
+          ruleCodes: ["G1"],
+          severity: "general",
+          notes: "Great sportsmanship",
+          refereeName: "Ref A",
+          deviceId: "dev-a",
+          createdAt: 1000,
+          updatedAt: 1000,
+          forJudges: true,
+          isDeleted: false,
+          version: 0,
+        },
+        {
+          id: "judge-note-2",
+          sku,
+          teamNumber: "2056A",
+          ruleCodes: ["G2"],
+          severity: "minor",
+          notes: "Default flag note",
+          refereeName: "Ref A",
+          deviceId: "dev-a",
+          createdAt: 1001,
+          updatedAt: 1001,
+          isDeleted: false,
+          version: 0,
+        },
+      ],
+      "SHR_J1"
+    );
+
+    const initial = await adapter.getNotesSince(sku, 0, "SHR_J1");
+    assert.strictEqual(initial.length, 2);
+    assert.strictEqual(initial.find((n) => n.id === "judge-note-1")?.forJudges, true);
+    assert.strictEqual(initial.find((n) => n.id === "judge-note-2")?.forJudges, false);
+
+    // Legacy client updates judge-note-1 without sending forJudges -> existing true is preserved
+    await adapter.applyNoteChanges(
+      sku,
+      [
+        {
+          id: "judge-note-1",
+          sku,
+          teamNumber: "1114A",
+          ruleCodes: ["G1"],
+          severity: "general",
+          notes: "Great sportsmanship (updated by legacy client)",
+          refereeName: "Ref A",
+          deviceId: "dev-a",
+          createdAt: 1000,
+          updatedAt: 2000,
+          isDeleted: false,
+          version: 0,
+        },
+      ],
+      "SHR_J1"
+    );
+    const afterLegacy = await adapter.getNotesSince(sku, 2, "SHR_J1");
+    assert.strictEqual(afterLegacy.length, 1);
+    assert.strictEqual(afterLegacy[0].forJudges, true);
+
+    // Explicit toggle back to false
+    await adapter.applyNoteChanges(
+      sku,
+      [
+        {
+          id: "judge-note-1",
+          sku,
+          teamNumber: "1114A",
+          ruleCodes: ["G1"],
+          severity: "general",
+          notes: "Great sportsmanship (unflagged)",
+          refereeName: "Ref A",
+          deviceId: "dev-a",
+          createdAt: 1000,
+          updatedAt: 3000,
+          forJudges: false,
+          isDeleted: false,
+          version: 0,
+        },
+      ],
+      "SHR_J1"
+    );
+    const afterToggle = await adapter.getNotesSince(sku, 3, "SHR_J1");
+    assert.strictEqual(afterToggle.length, 1);
+    assert.strictEqual(afterToggle[0].forJudges, false);
+  });
+
+  it("should persist, merge concurrent reports, and preserve newer edits when older reports arrive", async () => {
+    const adapter = new LocalSqliteAdapter(":memory:");
+    await adapter.init();
+
+    const sku = "RE-VRC-26-4002";
+    // 1. Alice creates a note
+    await adapter.applyNoteChanges(
+      sku,
+      [
+        {
+          id: "rep-note-1",
+          sku,
+          teamNumber: "9999A",
+          ruleCodes: ["G1"],
+          severity: "minor",
+          notes: "Initial text",
+          refereeName: "Alice",
+          deviceId: "dev-alice",
+          createdAt: 1000,
+          updatedAt: 1000,
+          forJudges: false,
+          reports: [],
+          isDeleted: false,
+          version: 0,
+        },
+      ],
+      "SHR_R1"
+    );
+
+    // 2. Bob reports the note at t=2000
+    await adapter.applyNoteChanges(
+      sku,
+      [
+        {
+          id: "rep-note-1",
+          sku,
+          teamNumber: "9999A",
+          ruleCodes: ["G1"],
+          severity: "minor",
+          notes: "Initial text",
+          refereeName: "Alice",
+          deviceId: "dev-alice",
+          createdAt: 1000,
+          updatedAt: 2000,
+          forJudges: false,
+          reports: [{ reportedBy: "Bob", reportedByDeviceId: "dev-bob", reportedAt: 2000 }],
+          isDeleted: false,
+          version: 0,
+        },
+      ],
+      "SHR_R1"
+    );
+
+    // 3. Alice concurrently edits note at t=2500 with empty reports & forJudges=true -> Bob's report must be preserved
+    await adapter.applyNoteChanges(
+      sku,
+      [
+        {
+          id: "rep-note-1",
+          sku,
+          teamNumber: "9999A",
+          ruleCodes: ["G1"],
+          severity: "major",
+          notes: "Edited by Alice",
+          refereeName: "Alice",
+          deviceId: "dev-alice",
+          createdAt: 1000,
+          updatedAt: 2500,
+          forJudges: true,
+          reports: [],
+          isDeleted: false,
+          version: 0,
+        },
+      ],
+      "SHR_R1"
+    );
+
+    const afterEdit = await adapter.getNotesSince(sku, 2, "SHR_R1");
+    assert.strictEqual(afterEdit.length, 1);
+    assert.strictEqual(afterEdit[0].notes, "Edited by Alice");
+    assert.strictEqual(afterEdit[0].forJudges, true);
+    assert.deepStrictEqual(afterEdit[0].reports, [
+      { reportedBy: "Bob", reportedByDeviceId: "dev-bob", reportedAt: 2000 },
+    ]);
+
+    // 4. Carol concurrently reports with older updatedAt=2100 and stale note text -> report merges & version bumps without reverting Alice's edit
+    const carolPush = await adapter.applyNoteChanges(
+      sku,
+      [
+        {
+          id: "rep-note-1",
+          sku,
+          teamNumber: "9999A",
+          ruleCodes: ["G1"],
+          severity: "minor",
+          notes: "Initial text",
+          refereeName: "Alice",
+          deviceId: "dev-alice",
+          createdAt: 1000,
+          updatedAt: 2100,
+          forJudges: false,
+          reports: [{ reportedBy: "Carol", reportedByDeviceId: "dev-carol", reportedAt: 2100 }],
+          isDeleted: false,
+          version: 0,
+        },
+      ],
+      "SHR_R1"
+    );
+    assert.strictEqual(carolPush.latestVersion, 4);
+
+    const afterCarol = await adapter.getNotesSince(sku, 3, "SHR_R1");
+    assert.strictEqual(afterCarol.length, 1);
+    assert.strictEqual(afterCarol[0].notes, "Edited by Alice");
+    assert.strictEqual(afterCarol[0].forJudges, true);
+    assert.deepStrictEqual(afterCarol[0].reports, [
+      { reportedBy: "Bob", reportedByDeviceId: "dev-bob", reportedAt: 2000 },
+      { reportedBy: "Carol", reportedByDeviceId: "dev-carol", reportedAt: 2100 },
+    ]);
+
+    // 5. Intruder in another session cannot inject a report into SHR_R1's note
+    await adapter.applyNoteChanges(
+      sku,
+      [
+        {
+          id: "rep-note-1",
+          sku,
+          teamNumber: "9999A",
+          ruleCodes: ["G1"],
+          severity: "minor",
+          notes: "Tampered",
+          refereeName: "Intruder",
+          deviceId: "dev-intruder",
+          createdAt: 1000,
+          updatedAt: 9999,
+          forJudges: false,
+          reports: [{ reportedBy: "Intruder", reportedByDeviceId: "dev-intruder", reportedAt: 9999 }],
+          isDeleted: false,
+          version: 0,
+        },
+      ],
+      "SHR_OTHER"
+    );
+
+    const afterIntruder = await adapter.getNotesSince(sku, 0, "SHR_R1");
+    assert.strictEqual(afterIntruder.length, 1);
+    assert.strictEqual(afterIntruder[0].notes, "Edited by Alice");
+    assert.strictEqual(afterIntruder[0].reports?.length, 2);
   });
 
   it("should touch session activity and purge only expired sessions with their notes and photos", async () => {

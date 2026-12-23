@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert";
 import { createSyncApp } from "../src/core/app.js";
+import { LocalSqliteAdapter } from "../src/adapters/local-sqlite.js";
 import type { StorageAdapter, IncidentNoteRecord, EventRecord } from "../src/core/types.js";
 
 class MockStorageAdapter implements StorageAdapter {
@@ -657,6 +658,166 @@ describe("Sync Server Endpoints", () => {
       const pushExpiredJson = await pushExpired.json();
       assert.strictEqual(pushExpiredJson.expired, true);
       assert.strictEqual(pushExpiredJson.ended, true);
+    });
+
+    it("syncs forJudges flag and note reports end-to-end across devices with SQLite storage", async () => {
+      const storage = new LocalSqliteAdapter(":memory:");
+      await storage.init();
+      const app = createSyncApp(storage);
+      const sku = "RE-V5RC-26-7777";
+
+      // Admin Alice creates a share session and Bob & Carol join
+      const createRes = await app.request("/api/share/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sku,
+          adminDeviceId: "dev-alice",
+          adminRefereeName: "Alice",
+        }),
+      });
+      const { session } = await createRes.json();
+      const shareId = session.id as string;
+
+      for (const member of [
+        { deviceId: "dev-bob", refereeName: "Bob" },
+        { deviceId: "dev-carol", refereeName: "Carol" },
+      ]) {
+        const joinRes = await app.request("/api/share/join", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ shareId, ...member }),
+        });
+        assert.strictEqual(joinRes.status, 200);
+      }
+
+      // Alice pushes a note flagged forJudges: true
+      const push1 = await app.request("/api/sync/push", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sku,
+          shareId,
+          deviceId: "dev-alice",
+          changes: [
+            {
+              id: "e2e-note-1",
+              sku,
+              teamNumber: "1234A",
+              matchId: "Q1",
+              ruleCodes: ["<G1>"],
+              severity: "general",
+              notes: "Noteworthy conduct for judges",
+              refereeName: "Alice",
+              deviceId: "dev-alice",
+              createdAt: 1000,
+              updatedAt: 1000,
+              forJudges: true,
+              reports: [],
+              isDeleted: false,
+              version: 0,
+            },
+          ],
+        }),
+      });
+      assert.strictEqual(push1.status, 200);
+
+      // Bob pulls and receives forJudges: true and reports: []
+      const bobPull1 = await (
+        await app.request(`/api/sync/pull?sku=${sku}&since=0&shareId=${shareId}&deviceId=dev-bob`)
+      ).json();
+      assert.strictEqual(bobPull1.changes.length, 1);
+      assert.strictEqual(bobPull1.changes[0].forJudges, true);
+      assert.deepStrictEqual(bobPull1.changes[0].reports, []);
+
+      // Bob reports the note
+      const bobReportPush = await app.request("/api/sync/push", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sku,
+          shareId,
+          deviceId: "dev-bob",
+          changes: [
+            {
+              ...bobPull1.changes[0],
+              updatedAt: 2000,
+              reports: [
+                {
+                  reportedBy: "Bob",
+                  reportedByDeviceId: "dev-bob",
+                  reportedAt: 2000,
+                },
+              ],
+            },
+          ],
+        }),
+      });
+      assert.strictEqual(bobReportPush.status, 200);
+
+      // Carol concurrently reports the note (with an older timestamp) before pulling Bob's report
+      const carolReportPush = await app.request("/api/sync/push", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sku,
+          shareId,
+          deviceId: "dev-carol",
+          changes: [
+            {
+              ...bobPull1.changes[0],
+              updatedAt: 1900,
+              reports: [
+                {
+                  reportedBy: "Carol",
+                  reportedByDeviceId: "dev-carol",
+                  reportedAt: 1900,
+                },
+              ],
+            },
+          ],
+        }),
+      });
+      assert.strictEqual(carolReportPush.status, 200);
+
+      // Admin Alice pulls since version 1 and receives BOTH Bob's and Carol's reports
+      const alicePull = await (
+        await app.request(`/api/sync/pull?sku=${sku}&since=1&shareId=${shareId}&deviceId=dev-alice`)
+      ).json();
+      assert.strictEqual(alicePull.changes.length, 1);
+      assert.strictEqual(alicePull.changes[0].forJudges, true);
+      assert.deepStrictEqual(alicePull.changes[0].reports, [
+        { reportedBy: "Carol", reportedByDeviceId: "dev-carol", reportedAt: 1900 },
+        { reportedBy: "Bob", reportedByDeviceId: "dev-bob", reportedAt: 2000 },
+      ]);
+
+      // Alice toggles forJudges to false; Bob pulls and sees forJudges: false while reports remain intact
+      const aliceTogglePush = await app.request("/api/sync/push", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sku,
+          shareId,
+          deviceId: "dev-alice",
+          changes: [
+            {
+              ...alicePull.changes[0],
+              updatedAt: 3000,
+              forJudges: false,
+            },
+          ],
+        }),
+      });
+      assert.strictEqual(aliceTogglePush.status, 200);
+
+      const bobPull2 = await (
+        await app.request(
+          `/api/sync/pull?sku=${sku}&since=${alicePull.latestVersion}&shareId=${shareId}&deviceId=dev-bob`
+        )
+      ).json();
+      assert.strictEqual(bobPull2.changes.length, 1);
+      assert.strictEqual(bobPull2.changes[0].forJudges, false);
+      assert.strictEqual(bobPull2.changes[0].reports.length, 2);
     });
   });
 });

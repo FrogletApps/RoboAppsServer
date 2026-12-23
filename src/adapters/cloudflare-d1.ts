@@ -1,38 +1,23 @@
 import type { D1Database } from "@cloudflare/workers-types";
 import {
-  MAX_PHOTOS_PER_NOTE,
   type StorageAdapter,
   type EventRecord,
   type IncidentNoteRecord,
   type NotePhotoMeta,
+  type NoteReportEntry,
   type PurgeExpiredSessionsResult,
   type ShareSessionRecord,
   type ShareParticipant,
 } from "../core/types.js";
-
-function sanitizePhotoIds(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  const seen = new Set<string>();
-  const clean: string[] = [];
-  for (const item of raw) {
-    if (typeof item !== "string") continue;
-    const trimmed = item.trim();
-    if (!trimmed || trimmed.length > 64 || seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    clean.push(trimmed);
-    if (clean.length >= MAX_PHOTOS_PER_NOTE) break;
-  }
-  return clean;
-}
-
-function parsePhotoIds(raw: unknown): string[] {
-  if (typeof raw !== "string" || !raw.trim()) return [];
-  try {
-    return sanitizePhotoIds(JSON.parse(raw));
-  } catch {
-    return [];
-  }
-}
+import {
+  mergeNoteReports,
+  parseForJudges,
+  parseNoteReports,
+  parseOptionalForJudges,
+  parsePhotoIds,
+  sanitizeNoteReports,
+  sanitizePhotoIds,
+} from "../core/note-fields.js";
 
 export class CloudflareD1Adapter implements StorageAdapter {
   private db: D1Database;
@@ -72,6 +57,8 @@ export class CloudflareD1Adapter implements StorageAdapter {
             createdAt INTEGER NOT NULL,
             updatedAt INTEGER NOT NULL,
             photoIds TEXT NOT NULL DEFAULT '[]',
+            reports TEXT NOT NULL DEFAULT '[]',
+            forJudges INTEGER NOT NULL DEFAULT 0,
             isDeleted INTEGER NOT NULL DEFAULT 0,
             version INTEGER NOT NULL
           )
@@ -95,28 +82,34 @@ export class CloudflareD1Adapter implements StorageAdapter {
         `),
       ]);
 
-      // Idempotent migrations for existing databases missing notes.shareId / notes.photoIds
+      // Idempotent migrations for existing databases missing newer notes columns
       const { results: noteColumns } = await this.db
         .prepare("PRAGMA table_info(notes)")
         .all<{ name: string }>();
-      if (!noteColumns?.some((col) => col.name === "shareId")) {
-        try {
-          await this.db.prepare("ALTER TABLE notes ADD COLUMN shareId TEXT").run();
-        } catch (migrationError: any) {
-          if (!String(migrationError?.message || "").toLowerCase().includes("duplicate column")) {
-            throw migrationError;
+      const addNoteColumnIfMissing = async (columnName: string, alterSql: string) => {
+        if (!noteColumns?.some((col) => col.name === columnName)) {
+          try {
+            await this.db.prepare(alterSql).run();
+          } catch (migrationError: any) {
+            if (!String(migrationError?.message || "").toLowerCase().includes("duplicate column")) {
+              throw migrationError;
+            }
           }
         }
-      }
-      if (!noteColumns?.some((col) => col.name === "photoIds")) {
-        try {
-          await this.db.prepare("ALTER TABLE notes ADD COLUMN photoIds TEXT NOT NULL DEFAULT '[]'").run();
-        } catch (migrationError: any) {
-          if (!String(migrationError?.message || "").toLowerCase().includes("duplicate column")) {
-            throw migrationError;
-          }
-        }
-      }
+      };
+      await addNoteColumnIfMissing("shareId", "ALTER TABLE notes ADD COLUMN shareId TEXT");
+      await addNoteColumnIfMissing(
+        "photoIds",
+        "ALTER TABLE notes ADD COLUMN photoIds TEXT NOT NULL DEFAULT '[]'"
+      );
+      await addNoteColumnIfMissing(
+        "reports",
+        "ALTER TABLE notes ADD COLUMN reports TEXT NOT NULL DEFAULT '[]'"
+      );
+      await addNoteColumnIfMissing(
+        "forJudges",
+        "ALTER TABLE notes ADD COLUMN forJudges INTEGER NOT NULL DEFAULT 0"
+      );
       await this.db
         .prepare("CREATE INDEX IF NOT EXISTS idx_notes_share_ver ON notes (sku, shareId, version)")
         .run();
@@ -193,8 +186,10 @@ export class CloudflareD1Adapter implements StorageAdapter {
       ...r,
       shareId: r.shareId ?? undefined,
       isDeleted: Boolean(r.isDeleted),
+      forJudges: parseForJudges(r.forJudges),
       ruleCodes: JSON.parse(r.ruleCodes),
       photoIds: parsePhotoIds(r.photoIds),
+      reports: parseNoteReports(r.reports),
     }));
   }
 
@@ -214,10 +209,39 @@ export class CloudflareD1Adapter implements StorageAdapter {
       return { latestVersion: currentMax };
     }
 
+    const existingById = new Map<
+      string,
+      { shareId: string | null; updatedAt: number; reports: NoteReportEntry[]; forJudges: boolean }
+    >();
+    const uniqueIds = Array.from(new Set(changes.map((c) => c.id).filter(Boolean)));
+    const D1_QUERY_PARAM_LIMIT = 90;
+    for (let i = 0; i < uniqueIds.length; i += D1_QUERY_PARAM_LIMIT) {
+      const idChunk = uniqueIds.slice(i, i + D1_QUERY_PARAM_LIMIT);
+      const placeholders = idChunk.map(() => "?").join(", ");
+      const { results } = await this.db
+        .prepare(`SELECT id, shareId, updatedAt, reports, forJudges FROM notes WHERE id IN (${placeholders})`)
+        .bind(...idChunk)
+        .all<{
+          id: string;
+          shareId: string | null;
+          updatedAt: number;
+          reports: string | null;
+          forJudges: number | null;
+        }>();
+      for (const row of results || []) {
+        existingById.set(row.id, {
+          shareId: row.shareId ?? null,
+          updatedAt: Number(row.updatedAt ?? 0),
+          reports: parseNoteReports(row.reports),
+          forJudges: parseForJudges(row.forJudges),
+        });
+      }
+    }
+
     const D1_BATCH_LIMIT = 100;
     const insertSql = `
-      INSERT INTO notes (id, sku, shareId, teamNumber, matchId, ruleCodes, severity, notes, refereeName, deviceId, createdAt, updatedAt, photoIds, isDeleted, version)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO notes (id, sku, shareId, teamNumber, matchId, ruleCodes, severity, notes, refereeName, deviceId, createdAt, updatedAt, photoIds, reports, forJudges, isDeleted, version)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         sku=excluded.sku,
         shareId=COALESCE(notes.shareId, excluded.shareId),
@@ -231,24 +255,99 @@ export class CloudflareD1Adapter implements StorageAdapter {
         createdAt=excluded.createdAt,
         updatedAt=excluded.updatedAt,
         photoIds=excluded.photoIds,
+        reports=excluded.reports,
+        forJudges=CASE WHEN ? = 1 THEN excluded.forJudges ELSE notes.forJudges END,
         isDeleted=excluded.isDeleted,
         version=excluded.version
       WHERE excluded.updatedAt > notes.updatedAt
         AND (notes.shareId IS NULL OR excluded.shareId IS NULL OR notes.shareId = excluded.shareId)
     `;
+    const mergeReportsOnlySql = `
+      UPDATE notes
+      SET reports = ?, version = ?
+      WHERE id = ?
+        AND (shareId IS NULL OR ? IS NULL OR shareId = ?)
+    `;
 
-    for (let i = 0; i < changes.length; i += D1_BATCH_LIMIT) {
-      const chunk = changes.slice(i, i + D1_BATCH_LIMIT);
-      const statements = [];
+    const pendingStatements: ReturnType<D1Database["prepare"]>[] = [];
 
-      for (const record of chunk) {
+    for (const record of changes) {
+      const effectiveShareId = shareId ?? record.shareId ?? null;
+      const cleanPhotoIds = sanitizePhotoIds(record.photoIds);
+      const incomingReports = sanitizeNoteReports(record.reports);
+      const incomingForJudges = parseOptionalForJudges(record.forJudges);
+      const existing = existingById.get(record.id);
+
+      if (existing) {
+        const sameSession =
+          existing.shareId === null ||
+          effectiveShareId === null ||
+          existing.shareId === effectiveShareId;
+        if (!sameSession) {
+          continue;
+        }
+
+        const { merged: mergedReports, addedNew } = mergeNoteReports(
+          existing.reports,
+          incomingReports
+        );
+
+        if (record.updatedAt > existing.updatedAt) {
+          currentMax += 1;
+          const finalForJudges =
+            incomingForJudges !== undefined ? incomingForJudges : existing.forJudges;
+          pendingStatements.push(
+            this.db.prepare(insertSql).bind(
+              record.id,
+              sku || record.sku,
+              effectiveShareId,
+              record.teamNumber,
+              record.matchId ?? null,
+              JSON.stringify(record.ruleCodes || []),
+              record.severity,
+              record.notes,
+              record.refereeName,
+              record.deviceId,
+              record.createdAt,
+              record.updatedAt,
+              JSON.stringify(cleanPhotoIds),
+              JSON.stringify(mergedReports),
+              finalForJudges ? 1 : 0,
+              record.isDeleted ? 1 : 0,
+              currentMax,
+              incomingForJudges !== undefined ? 1 : 0
+            )
+          );
+          existingById.set(record.id, {
+            shareId: existing.shareId ?? effectiveShareId,
+            updatedAt: record.updatedAt,
+            reports: mergedReports,
+            forJudges: finalForJudges,
+          });
+        } else if (addedNew) {
+          currentMax += 1;
+          pendingStatements.push(
+            this.db.prepare(mergeReportsOnlySql).bind(
+              JSON.stringify(mergedReports),
+              currentMax,
+              record.id,
+              effectiveShareId,
+              effectiveShareId
+            )
+          );
+          existingById.set(record.id, {
+            ...existing,
+            reports: mergedReports,
+          });
+        }
+      } else {
         currentMax += 1;
-        const cleanPhotoIds = sanitizePhotoIds(record.photoIds);
-        statements.push(
+        const finalForJudges = incomingForJudges ?? false;
+        pendingStatements.push(
           this.db.prepare(insertSql).bind(
             record.id,
             sku || record.sku,
-            shareId ?? record.shareId ?? null,
+            effectiveShareId,
             record.teamNumber,
             record.matchId ?? null,
             JSON.stringify(record.ruleCodes || []),
@@ -259,13 +358,25 @@ export class CloudflareD1Adapter implements StorageAdapter {
             record.createdAt,
             record.updatedAt,
             JSON.stringify(cleanPhotoIds),
+            JSON.stringify(incomingReports),
+            finalForJudges ? 1 : 0,
             record.isDeleted ? 1 : 0,
-            currentMax
+            currentMax,
+            incomingForJudges !== undefined ? 1 : 0
           )
         );
+        existingById.set(record.id, {
+          shareId: effectiveShareId,
+          updatedAt: record.updatedAt,
+          reports: incomingReports,
+          forJudges: finalForJudges,
+        });
       }
+    }
 
-      await this.db.batch(statements);
+    for (let i = 0; i < pendingStatements.length; i += D1_BATCH_LIMIT) {
+      const chunk = pendingStatements.slice(i, i + D1_BATCH_LIMIT);
+      await this.db.batch(chunk);
     }
 
     return { latestVersion: currentMax };

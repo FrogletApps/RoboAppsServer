@@ -269,3 +269,191 @@ describe("CloudflareD1Adapter - touchShareSession and purgeExpiredSessions", () 
     assert.deepStrictEqual(batchCalls[0][2]._params, ["OLD111"]);
   });
 });
+
+describe("CloudflareD1Adapter - forJudges and reports sync", () => {
+  it("should add missing reports and forJudges columns during init migration", async () => {
+    const executedQueries: string[] = [];
+    const mockDb = {
+      prepare(query: string) {
+        return {
+          bind() {
+            return this;
+          },
+          async all<T = any>(): Promise<{ results: T[] }> {
+            if (query.includes("PRAGMA table_info(notes)")) {
+              return {
+                results: [
+                  { name: "id" },
+                  { name: "shareId" },
+                  { name: "photoIds" },
+                ] as T[],
+              };
+            }
+            return { results: [] };
+          },
+          async run() {
+            executedQueries.push(query);
+            return { success: true };
+          },
+        };
+      },
+      async batch(statements: any[]) {
+        return statements.map(() => ({ success: true }));
+      },
+    };
+
+    const adapter = new CloudflareD1Adapter(mockDb as any);
+    await adapter.init();
+
+    assert.ok(executedQueries.some((q) => q.includes("ALTER TABLE notes ADD COLUMN reports")));
+    assert.ok(executedQueries.some((q) => q.includes("ALTER TABLE notes ADD COLUMN forJudges")));
+    assert.ok(!executedQueries.some((q) => q.includes("ALTER TABLE notes ADD COLUMN shareId")));
+    assert.ok(!executedQueries.some((q) => q.includes("ALTER TABLE notes ADD COLUMN photoIds")));
+  });
+
+  it("should parse forJudges and reports in getNotesSince and merge reports in applyNoteChanges", async () => {
+    const batchCalls: any[][] = [];
+    const mockDb = {
+      prepare(query: string) {
+        const boundParams: any[] = [];
+        return {
+          _query: query,
+          _params: boundParams,
+          bind(...params: any[]) {
+            boundParams.push(...params);
+            return this;
+          },
+          async first<T = any>(): Promise<T | null> {
+            if (query.includes("SELECT MAX(version)")) {
+              return { maxVer: 5 } as T;
+            }
+            return null;
+          },
+          async all<T = any>(): Promise<{ results: T[] }> {
+            if (query.includes("SELECT id, shareId, updatedAt, reports, forJudges FROM notes")) {
+              return {
+                results: [
+                  {
+                    id: "note-merge-1",
+                    shareId: "SHR100",
+                    updatedAt: 2000,
+                    reports: JSON.stringify([
+                      { reportedBy: "Bob", reportedByDeviceId: "dev-bob", reportedAt: 2000 },
+                    ]),
+                    forJudges: 1,
+                  },
+                  {
+                    id: "note-other-session",
+                    shareId: "SHR999",
+                    updatedAt: 1000,
+                    reports: "[]",
+                    forJudges: 0,
+                  },
+                ] as T[],
+              };
+            }
+            if (query.includes("SELECT * FROM notes")) {
+              return {
+                results: [
+                  {
+                    id: "note-merge-1",
+                    sku: "RE-VRC-26-5000",
+                    shareId: "SHR100",
+                    teamNumber: "1234A",
+                    matchId: null,
+                    ruleCodes: JSON.stringify(["G1"]),
+                    severity: "minor",
+                    notes: "Flagged",
+                    refereeName: "Alice",
+                    deviceId: "dev-alice",
+                    createdAt: 1000,
+                    updatedAt: 2000,
+                    photoIds: "[]",
+                    reports: JSON.stringify([
+                      { reportedBy: "Bob", reportedByDeviceId: "dev-bob", reportedAt: 2000 },
+                    ]),
+                    forJudges: 1,
+                    isDeleted: 0,
+                    version: 6,
+                  },
+                ] as T[],
+              };
+            }
+            return { results: [] };
+          },
+          async run() {
+            return { success: true };
+          },
+        };
+      },
+      async batch(statements: any[]) {
+        batchCalls.push(statements);
+        return statements.map(() => ({ success: true }));
+      },
+    };
+
+    const adapter = new CloudflareD1Adapter(mockDb as any);
+
+    // 1. Pull parses forJudges as boolean and reports as array
+    const pulled = await adapter.getNotesSince("RE-VRC-26-5000", 0, "SHR100");
+    assert.strictEqual(pulled.length, 1);
+    assert.strictEqual(pulled[0].forJudges, true);
+    assert.deepStrictEqual(pulled[0].reports, [
+      { reportedBy: "Bob", reportedByDeviceId: "dev-bob", reportedAt: 2000 },
+    ]);
+
+    // 2. Push:
+    //    - note-merge-1 with older updatedAt=1800 and a new Carol report -> emits report-only UPDATE
+    //    - note-other-session from SHR100 -> blocked (no statement emitted)
+    const pushRes = await adapter.applyNoteChanges(
+      "RE-VRC-26-5000",
+      [
+        {
+          id: "note-merge-1",
+          sku: "RE-VRC-26-5000",
+          teamNumber: "1234A",
+          ruleCodes: ["G1"],
+          severity: "minor",
+          notes: "Stale text",
+          refereeName: "Alice",
+          deviceId: "dev-alice",
+          createdAt: 1000,
+          updatedAt: 1800,
+          forJudges: false,
+          reports: [{ reportedBy: "Carol", reportedByDeviceId: "dev-carol", reportedAt: 1800 }],
+          isDeleted: false,
+          version: 0,
+        },
+        {
+          id: "note-other-session",
+          sku: "RE-VRC-26-5000",
+          teamNumber: "9999X",
+          ruleCodes: ["G1"],
+          severity: "minor",
+          notes: "Cross session attack",
+          refereeName: "Intruder",
+          deviceId: "dev-intruder",
+          createdAt: 1000,
+          updatedAt: 9999,
+          forJudges: true,
+          reports: [{ reportedBy: "Intruder", reportedByDeviceId: "dev-intruder", reportedAt: 9999 }],
+          isDeleted: false,
+          version: 0,
+        },
+      ],
+      "SHR100"
+    );
+
+    assert.strictEqual(pushRes.latestVersion, 6);
+    assert.strictEqual(batchCalls.length, 1);
+    assert.strictEqual(batchCalls[0].length, 1);
+    const stmt = batchCalls[0][0];
+    assert.ok(stmt._query.includes("UPDATE notes"));
+    assert.deepStrictEqual(JSON.parse(stmt._params[0]), [
+      { reportedBy: "Carol", reportedByDeviceId: "dev-carol", reportedAt: 1800 },
+      { reportedBy: "Bob", reportedByDeviceId: "dev-bob", reportedAt: 2000 },
+    ]);
+    assert.strictEqual(stmt._params[1], 6);
+    assert.strictEqual(stmt._params[2], "note-merge-1");
+  });
+});

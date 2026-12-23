@@ -44,8 +44,15 @@ export interface MatchRecord {
 
 export const MAX_PHOTO_SIZE_BYTES = 250 * 1024; // 250 KB per compressed photo
 export const MAX_PHOTOS_PER_NOTE = 20;
+export const MAX_REPORTS_PER_NOTE = 100;
 export const DEFAULT_PHOTO_RETENTION_DAYS = 60;
 export const DEFAULT_SESSION_RETENTION_DAYS = 30;
+
+export interface NoteReportEntry {
+  reportedBy: string;
+  reportedByDeviceId: string;
+  reportedAt: number;
+}
 
 export interface IncidentNoteRecord {
   id: string; // UUID v4
@@ -61,6 +68,8 @@ export interface IncidentNoteRecord {
   createdAt: number; // UTC timestamp ms
   updatedAt: number; // UTC timestamp ms
   photoIds?: string[];
+  reports?: NoteReportEntry[];
+  forJudges?: boolean;
   isDeleted: boolean;
   version: number;
 }

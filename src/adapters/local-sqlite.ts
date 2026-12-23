@@ -1,6 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
 import {
-  MAX_PHOTOS_PER_NOTE,
   type StorageAdapter,
   type PhotoBlobStore,
   type EventRecord,
@@ -10,30 +9,15 @@ import {
   type ShareSessionRecord,
   type ShareParticipant,
 } from "../core/types.js";
-
-function sanitizePhotoIds(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  const seen = new Set<string>();
-  const clean: string[] = [];
-  for (const item of raw) {
-    if (typeof item !== "string") continue;
-    const trimmed = item.trim();
-    if (!trimmed || trimmed.length > 64 || seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    clean.push(trimmed);
-    if (clean.length >= MAX_PHOTOS_PER_NOTE) break;
-  }
-  return clean;
-}
-
-function parsePhotoIds(raw: unknown): string[] {
-  if (typeof raw !== "string" || !raw.trim()) return [];
-  try {
-    return sanitizePhotoIds(JSON.parse(raw));
-  } catch {
-    return [];
-  }
-}
+import {
+  mergeNoteReports,
+  parseForJudges,
+  parseNoteReports,
+  parseOptionalForJudges,
+  parsePhotoIds,
+  sanitizeNoteReports,
+  sanitizePhotoIds,
+} from "../core/note-fields.js";
 
 export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
   private db: DatabaseSync;
@@ -69,6 +53,8 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
         createdAt INTEGER NOT NULL,
         updatedAt INTEGER NOT NULL,
         photoIds TEXT NOT NULL DEFAULT '[]',
+        reports TEXT NOT NULL DEFAULT '[]',
+        forJudges INTEGER NOT NULL DEFAULT 0,
         isDeleted INTEGER NOT NULL DEFAULT 0,
         version INTEGER NOT NULL
       );
@@ -111,13 +97,19 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
       );
     `);
 
-    // Idempotent migrations for existing databases missing notes.shareId / notes.photoIds
+    // Idempotent migrations for existing databases missing newer notes columns
     const noteColumns = this.db.prepare("PRAGMA table_info(notes)").all() as { name: string }[];
     if (!noteColumns.some((col) => col.name === "shareId")) {
       this.db.exec("ALTER TABLE notes ADD COLUMN shareId TEXT;");
     }
     if (!noteColumns.some((col) => col.name === "photoIds")) {
       this.db.exec("ALTER TABLE notes ADD COLUMN photoIds TEXT NOT NULL DEFAULT '[]';");
+    }
+    if (!noteColumns.some((col) => col.name === "reports")) {
+      this.db.exec("ALTER TABLE notes ADD COLUMN reports TEXT NOT NULL DEFAULT '[]';");
+    }
+    if (!noteColumns.some((col) => col.name === "forJudges")) {
+      this.db.exec("ALTER TABLE notes ADD COLUMN forJudges INTEGER NOT NULL DEFAULT 0;");
     }
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_notes_share_ver ON notes (sku, shareId, version);");
   }
@@ -155,8 +147,10 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
       ...r,
       shareId: r.shareId ?? undefined,
       isDeleted: Boolean(r.isDeleted),
+      forJudges: parseForJudges(r.forJudges),
       ruleCodes: JSON.parse(r.ruleCodes),
       photoIds: parsePhotoIds(r.photoIds),
+      reports: parseNoteReports(r.reports),
     }));
   }
 
@@ -170,9 +164,16 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
           .get(sku) as { maxVer: number | null });
     let currentMax = maxVerRow?.maxVer ?? 0;
 
+    if (!changes || changes.length === 0) {
+      return { latestVersion: currentMax };
+    }
+
+    const selectExistingStmt = this.db.prepare(
+      "SELECT shareId, updatedAt, reports, forJudges FROM notes WHERE id = ?"
+    );
     const upsertStmt = this.db.prepare(`
-      INSERT INTO notes (id, sku, shareId, teamNumber, matchId, ruleCodes, severity, notes, refereeName, deviceId, createdAt, updatedAt, photoIds, isDeleted, version)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO notes (id, sku, shareId, teamNumber, matchId, ruleCodes, severity, notes, refereeName, deviceId, createdAt, updatedAt, photoIds, reports, forJudges, isDeleted, version)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         sku=excluded.sku,
         shareId=COALESCE(notes.shareId, excluded.shareId),
@@ -186,34 +187,106 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
         createdAt=excluded.createdAt,
         updatedAt=excluded.updatedAt,
         photoIds=excluded.photoIds,
+        reports=excluded.reports,
+        forJudges=CASE WHEN ? = 1 THEN excluded.forJudges ELSE notes.forJudges END,
         isDeleted=excluded.isDeleted,
         version=excluded.version
       WHERE excluded.updatedAt > notes.updatedAt
         AND (notes.shareId IS NULL OR excluded.shareId IS NULL OR notes.shareId = excluded.shareId)
     `);
+    const mergeReportsOnlyStmt = this.db.prepare(`
+      UPDATE notes
+      SET reports = ?, version = ?
+      WHERE id = ?
+        AND (shareId IS NULL OR ? IS NULL OR shareId = ?)
+    `);
 
     this.db.exec("BEGIN;");
     try {
       for (const record of changes) {
-        currentMax += 1;
+        const effectiveShareId = shareId ?? record.shareId ?? null;
         const cleanPhotoIds = sanitizePhotoIds(record.photoIds);
-        upsertStmt.run(
-          record.id,
-          sku || record.sku,
-          shareId ?? record.shareId ?? null,
-          record.teamNumber,
-          record.matchId ?? null,
-          JSON.stringify(record.ruleCodes || []),
-          record.severity,
-          record.notes,
-          record.refereeName,
-          record.deviceId,
-          record.createdAt,
-          record.updatedAt,
-          JSON.stringify(cleanPhotoIds),
-          record.isDeleted ? 1 : 0,
-          currentMax
-        );
+        const incomingReports = sanitizeNoteReports(record.reports);
+        const incomingForJudges = parseOptionalForJudges(record.forJudges);
+
+        const existing = selectExistingStmt.get(record.id) as
+          | { shareId: string | null; updatedAt: number; reports: string | null; forJudges: number | null }
+          | undefined;
+
+        if (existing) {
+          const existingShareId = existing.shareId ?? null;
+          const sameSession =
+            existingShareId === null ||
+            effectiveShareId === null ||
+            existingShareId === effectiveShareId;
+          if (!sameSession) {
+            continue;
+          }
+
+          const existingReports = parseNoteReports(existing.reports);
+          const { merged: mergedReports, addedNew } = mergeNoteReports(
+            existingReports,
+            incomingReports
+          );
+
+          if (record.updatedAt > Number(existing.updatedAt ?? 0)) {
+            currentMax += 1;
+            const finalForJudges =
+              incomingForJudges !== undefined ? incomingForJudges : parseForJudges(existing.forJudges);
+            upsertStmt.run(
+              record.id,
+              sku || record.sku,
+              effectiveShareId,
+              record.teamNumber,
+              record.matchId ?? null,
+              JSON.stringify(record.ruleCodes || []),
+              record.severity,
+              record.notes,
+              record.refereeName,
+              record.deviceId,
+              record.createdAt,
+              record.updatedAt,
+              JSON.stringify(cleanPhotoIds),
+              JSON.stringify(mergedReports),
+              finalForJudges ? 1 : 0,
+              record.isDeleted ? 1 : 0,
+              currentMax,
+              incomingForJudges !== undefined ? 1 : 0
+            );
+          } else if (addedNew) {
+            currentMax += 1;
+            mergeReportsOnlyStmt.run(
+              JSON.stringify(mergedReports),
+              currentMax,
+              record.id,
+              effectiveShareId,
+              effectiveShareId
+            );
+          }
+        } else {
+          currentMax += 1;
+          const finalForJudges = incomingForJudges ?? false;
+          upsertStmt.run(
+            record.id,
+            sku || record.sku,
+            effectiveShareId,
+            record.teamNumber,
+            record.matchId ?? null,
+            JSON.stringify(record.ruleCodes || []),
+            record.severity,
+            record.notes,
+            record.refereeName,
+            record.deviceId,
+            record.createdAt,
+            record.updatedAt,
+            JSON.stringify(cleanPhotoIds),
+            JSON.stringify(incomingReports),
+            finalForJudges ? 1 : 0,
+            record.isDeleted ? 1 : 0,
+            currentMax,
+            incomingForJudges !== undefined ? 1 : 0
+          );
+        }
       }
       this.db.exec("COMMIT;");
     } catch (err) {
