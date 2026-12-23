@@ -2,12 +2,14 @@ export interface HealthResponse {
   status: "ok";
   server: string;
   version: string;
+  environment?: string;
   timestamp: number;
 }
 
 export interface VersionResponse {
   server: string;
   version: string;
+  environment?: string;
 }
 
 export interface EventRecord {

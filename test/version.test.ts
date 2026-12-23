@@ -346,11 +346,81 @@ describe("Server Version Endpoints, Name Override & Headers", () => {
     });
   });
 
+  it("includes environment from Worker binding ENVIRONMENT on /api/version and /api/health", async () => {
+    const app = createSyncApp(new DummyStorageAdapter());
+
+    for (const envName of ["test", "live"]) {
+      const env = { ENVIRONMENT: envName };
+
+      const versionRes = await app.request("/api/version", {}, env);
+      assert.strictEqual(versionRes.status, 200);
+      assert.deepStrictEqual(await versionRes.json(), {
+        server: DEFAULT_SERVER_NAME,
+        version: SERVER_VERSION,
+        environment: envName,
+      });
+
+      const healthRes = await app.request("/api/health", {}, env);
+      assert.strictEqual(healthRes.status, 200);
+      const healthJson = (await healthRes.json()) as {
+        status: string;
+        server: string;
+        version: string;
+        environment?: string;
+        timestamp: number;
+      };
+      assert.strictEqual(healthJson.status, "ok");
+      assert.strictEqual(healthJson.server, DEFAULT_SERVER_NAME);
+      assert.strictEqual(healthJson.version, SERVER_VERSION);
+      assert.strictEqual(healthJson.environment, envName);
+    }
+  });
+
+  it("reads process.env.ENVIRONMENT, prefers Worker binding, and omits blank values", async () => {
+    const app = createSyncApp(new DummyStorageAdapter());
+    const previous = process.env.ENVIRONMENT;
+    process.env.ENVIRONMENT = "local";
+    try {
+      const nodeRes = await app.request("/api/version");
+      assert.deepStrictEqual(await nodeRes.json(), {
+        server: DEFAULT_SERVER_NAME,
+        version: SERVER_VERSION,
+        environment: "local",
+      });
+
+      const workerRes = await app.request("/api/version", {}, { ENVIRONMENT: "test" });
+      assert.deepStrictEqual(await workerRes.json(), {
+        server: DEFAULT_SERVER_NAME,
+        version: SERVER_VERSION,
+        environment: "test",
+      });
+
+      const blankRes = await app.request("/api/version", {}, { ENVIRONMENT: "   " });
+      assert.deepStrictEqual(await blankRes.json(), {
+        server: DEFAULT_SERVER_NAME,
+        version: SERVER_VERSION,
+        environment: "local",
+      });
+    } finally {
+      if (previous === undefined) {
+        delete process.env.ENVIRONMENT;
+      } else {
+        process.env.ENVIRONMENT = previous;
+      }
+    }
+
+    const unsetBlankRes = await app.request("/api/health", {}, { ENVIRONMENT: "   " });
+    const unsetBlankJson = (await unsetBlankRes.json()) as Record<string, unknown>;
+    assert.strictEqual("environment" in unsetBlankJson, false);
+  });
+
   it("exposes X-Server-Version via CORS for RoboRef and RoboVolunteers origins", async () => {
     const app = createSyncApp(new DummyStorageAdapter());
     const origins = [
       "https://roboref.app",
       "https://test.roboref.app",
+      "https://roboref.fyi",
+      "https://test.roboref.fyi",
       "https://robovolunteers.link",
       "https://test.robovolunteers.link",
     ];

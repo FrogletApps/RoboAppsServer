@@ -149,6 +149,7 @@ export function isAllowedOrigin(origin: string, envOrigins?: string): boolean {
   // Official RoboRef & Volunteer Hub domains
   if (
     /^https:\/\/(.*\.)?roboref\.app(:\d+)?$/i.test(origin) ||
+    /^https:\/\/(.*\.)?roboref\.fyi(:\d+)?$/i.test(origin) ||
     /^https:\/\/(.*\.)?robovolunteers\.link(:\d+)?$/i.test(origin) ||
     /^https:\/\/roboref-volunteer-hub\.james-pearson\.workers\.dev(:\d+)?$/i.test(origin)
   ) {
@@ -249,12 +250,21 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
     return resolveServerName(envName);
   }
 
+  function getServerEnvironment(env?: AppEnv["Bindings"]): string | undefined {
+    const rawEnv =
+      env?.ENVIRONMENT?.trim() ||
+      (typeof process !== "undefined" ? process.env?.ENVIRONMENT?.trim() : undefined);
+    return rawEnv || undefined;
+  }
+
   // Health check & discovery endpoint (for mDNS / local LAN detection)
   app.get("/api/health", (c) => {
+    const environment = getServerEnvironment(c.env);
     const payload: HealthResponse = {
       status: "ok",
       server: getServerName(c.env),
       version: SERVER_VERSION,
+      ...(environment ? { environment } : {}),
       timestamp: Date.now(),
     };
     return c.json(payload);
@@ -263,9 +273,11 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
   // Server version endpoint (readable by RoboRef and RoboVolunteers)
   app.get("/api/version", (c) => {
     c.header("Cache-Control", "no-store");
+    const environment = getServerEnvironment(c.env);
     const payload: VersionResponse = {
       server: getServerName(c.env),
       version: SERVER_VERSION,
+      ...(environment ? { environment } : {}),
     };
     return c.json(payload);
   });

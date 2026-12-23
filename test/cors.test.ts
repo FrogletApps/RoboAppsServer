@@ -23,6 +23,10 @@ describe("CORS Security Middleware & Origin Validation", () => {
       assert.strictEqual(isAllowedOrigin("https://roboref.app"), true);
       assert.strictEqual(isAllowedOrigin("https://test.roboref.app"), true);
       assert.strictEqual(isAllowedOrigin("https://staging.roboref.app:8443"), true);
+      assert.strictEqual(isAllowedOrigin("https://roboref.fyi"), true);
+      assert.strictEqual(isAllowedOrigin("https://www.roboref.fyi"), true);
+      assert.strictEqual(isAllowedOrigin("https://test.roboref.fyi"), true);
+      assert.strictEqual(isAllowedOrigin("https://staging.roboref.fyi:8443"), true);
       assert.strictEqual(isAllowedOrigin("https://robovolunteers.link"), true);
       assert.strictEqual(isAllowedOrigin("https://test.robovolunteers.link"), true);
       assert.strictEqual(isAllowedOrigin("https://staging.robovolunteers.link:8443"), true);
@@ -61,6 +65,7 @@ describe("CORS Security Middleware & Origin Validation", () => {
     it("rejects unauthorized external domains", () => {
       assert.strictEqual(isAllowedOrigin("https://evil.com"), false);
       assert.strictEqual(isAllowedOrigin("https://roboref.app.evil.com"), false);
+      assert.strictEqual(isAllowedOrigin("https://roboref.fyi.evil.com"), false);
       assert.strictEqual(isAllowedOrigin("https://robovolunteers.link.evil.com"), false);
       assert.strictEqual(isAllowedOrigin("http://8.8.8.8:8080"), false);
       assert.strictEqual(isAllowedOrigin("http://172.32.0.1"), false);
@@ -77,6 +82,16 @@ describe("CORS Security Middleware & Origin Validation", () => {
 
       assert.strictEqual(res.status, 200);
       assert.strictEqual(res.headers.get("Access-Control-Allow-Origin"), "https://roboref.app");
+    });
+
+    it("returns Access-Control-Allow-Origin for roboref.fyi origin", async () => {
+      const app = createSyncApp(new DummyStorageAdapter());
+      const res = await app.request("/api/health", {
+        headers: { Origin: "https://roboref.fyi" },
+      });
+
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(res.headers.get("Access-Control-Allow-Origin"), "https://roboref.fyi");
     });
 
     it("returns Access-Control-Allow-Origin for robovolunteers.link origin", async () => {
