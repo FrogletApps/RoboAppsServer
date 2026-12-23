@@ -819,5 +819,131 @@ describe("Sync Server Endpoints", () => {
       assert.strictEqual(bobPull2.changes[0].forJudges, false);
       assert.strictEqual(bobPull2.changes[0].reports.length, 2);
     });
+
+    it("syncs and merges editHistory end-to-end across devices with SQLite storage", async () => {
+      const storage = new LocalSqliteAdapter(":memory:");
+      await storage.init();
+      const app = createSyncApp(storage);
+      const sku = "RE-V5RC-26-8888";
+
+      const createRes = await app.request("/api/share/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sku,
+          adminDeviceId: "dev-alice",
+          adminRefereeName: "Alice",
+        }),
+      });
+      const { session } = await createRes.json();
+      const shareId = session.id as string;
+
+      const joinRes = await app.request("/api/share/join", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ shareId, deviceId: "dev-bob", refereeName: "Bob" }),
+      });
+      assert.strictEqual(joinRes.status, 200);
+
+      // Alice creates note
+      await app.request("/api/sync/push", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sku,
+          shareId,
+          deviceId: "dev-alice",
+          changes: [
+            {
+              id: "e2e-hist-1",
+              sku,
+              teamNumber: "1114A",
+              matchId: "Q1",
+              ruleCodes: ["<G1>"],
+              severity: "minor",
+              notes: "Original",
+              refereeName: "Alice",
+              deviceId: "dev-alice",
+              createdAt: 1000,
+              updatedAt: 1000,
+              editHistory: [],
+              forJudges: false,
+              isDeleted: false,
+              version: 0,
+            },
+          ],
+        }),
+      });
+
+      const bobPull1 = await (
+        await app.request(`/api/sync/pull?sku=${sku}&since=0&shareId=${shareId}&deviceId=dev-bob`)
+      ).json();
+      assert.deepStrictEqual(bobPull1.changes[0].editHistory, []);
+
+      // Alice edits note text and forJudges at t=3000
+      const aliceEdit = {
+        editedBy: "Alice",
+        editedByDeviceId: "dev-alice",
+        editedAt: 3000,
+        changes: {
+          notes: { from: "Original", to: "Updated by Alice" },
+          forJudges: { from: false, to: true },
+        },
+      };
+      await app.request("/api/sync/push", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sku,
+          shareId,
+          deviceId: "dev-alice",
+          changes: [
+            {
+              ...bobPull1.changes[0],
+              notes: "Updated by Alice",
+              forJudges: true,
+              updatedAt: 3000,
+              editHistory: [aliceEdit],
+            },
+          ],
+        }),
+      });
+
+      // Bob concurrently edits severity at t=2500 before pulling Alice's edit
+      const bobEdit = {
+        editedBy: "Bob",
+        editedByDeviceId: "dev-bob",
+        editedAt: 2500,
+        changes: {
+          severity: { from: "minor", to: "major" },
+        },
+      };
+      await app.request("/api/sync/push", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sku,
+          shareId,
+          deviceId: "dev-bob",
+          changes: [
+            {
+              ...bobPull1.changes[0],
+              severity: "major",
+              updatedAt: 2500,
+              editHistory: [bobEdit],
+            },
+          ],
+        }),
+      });
+
+      // Both devices pull since version 1 and see merged editHistory while preserving Alice's newer state
+      const alicePull = await (
+        await app.request(`/api/sync/pull?sku=${sku}&since=1&shareId=${shareId}&deviceId=dev-alice`)
+      ).json();
+      assert.strictEqual(alicePull.changes.length, 1);
+      assert.strictEqual(alicePull.changes[0].notes, "Updated by Alice");
+      assert.strictEqual(alicePull.changes[0].forJudges, true);
+      assert.deepStrictEqual(alicePull.changes[0].editHistory, [bobEdit, aliceEdit]);
+    });
   });
 });

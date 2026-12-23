@@ -45,8 +45,31 @@ export interface MatchRecord {
 export const MAX_PHOTO_SIZE_BYTES = 250 * 1024; // 250 KB per compressed photo
 export const MAX_PHOTOS_PER_NOTE = 20;
 export const MAX_REPORTS_PER_NOTE = 100;
+export const MAX_EDIT_HISTORY_PER_NOTE = 200;
 export const DEFAULT_PHOTO_RETENTION_DAYS = 60;
 export const DEFAULT_SESSION_RETENTION_DAYS = 30;
+
+export interface NoteValueChange<T> {
+  from: T;
+  to: T;
+}
+
+export interface NoteEditChanges {
+  teamNumber?: NoteValueChange<string>;
+  matchId?: NoteValueChange<string | null>;
+  severity?: NoteValueChange<string>;
+  ruleCodes?: NoteValueChange<string[]>;
+  notes?: NoteValueChange<string>;
+  photoCount?: NoteValueChange<number>;
+  forJudges?: NoteValueChange<boolean>;
+}
+
+export interface NoteEditEntry {
+  editedBy: string;
+  editedByDeviceId: string;
+  editedAt: number;
+  changes: NoteEditChanges;
+}
 
 export interface NoteReportEntry {
   reportedBy: string;
@@ -67,6 +90,7 @@ export interface IncidentNoteRecord {
   deviceId: string;
   createdAt: number; // UTC timestamp ms
   updatedAt: number; // UTC timestamp ms
+  editHistory?: NoteEditEntry[];
   photoIds?: string[];
   reports?: NoteReportEntry[];
   forJudges?: boolean;

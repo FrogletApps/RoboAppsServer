@@ -270,8 +270,8 @@ describe("CloudflareD1Adapter - touchShareSession and purgeExpiredSessions", () 
   });
 });
 
-describe("CloudflareD1Adapter - forJudges and reports sync", () => {
-  it("should add missing reports and forJudges columns during init migration", async () => {
+describe("CloudflareD1Adapter - editHistory, forJudges, and reports sync", () => {
+  it("should add missing editHistory, reports, and forJudges columns during init migration", async () => {
     const executedQueries: string[] = [];
     const mockDb = {
       prepare(query: string) {
@@ -305,13 +305,27 @@ describe("CloudflareD1Adapter - forJudges and reports sync", () => {
     const adapter = new CloudflareD1Adapter(mockDb as any);
     await adapter.init();
 
+    assert.ok(executedQueries.some((q) => q.includes("ALTER TABLE notes ADD COLUMN editHistory")));
     assert.ok(executedQueries.some((q) => q.includes("ALTER TABLE notes ADD COLUMN reports")));
     assert.ok(executedQueries.some((q) => q.includes("ALTER TABLE notes ADD COLUMN forJudges")));
     assert.ok(!executedQueries.some((q) => q.includes("ALTER TABLE notes ADD COLUMN shareId")));
     assert.ok(!executedQueries.some((q) => q.includes("ALTER TABLE notes ADD COLUMN photoIds")));
   });
 
-  it("should parse forJudges and reports in getNotesSince and merge reports in applyNoteChanges", async () => {
+  it("should parse editHistory, forJudges, and reports in getNotesSince and merge append-only fields in applyNoteChanges", async () => {
+    const existingEdit = {
+      editedBy: "Bob",
+      editedByDeviceId: "dev-bob",
+      editedAt: 1900,
+      changes: { forJudges: { from: false, to: true } },
+    };
+    const incomingEdit = {
+      editedBy: "Carol",
+      editedByDeviceId: "dev-carol",
+      editedAt: 1700,
+      changes: { severity: { from: "minor", to: "major" } },
+    };
+
     const batchCalls: any[][] = [];
     const mockDb = {
       prepare(query: string) {
@@ -330,13 +344,18 @@ describe("CloudflareD1Adapter - forJudges and reports sync", () => {
             return null;
           },
           async all<T = any>(): Promise<{ results: T[] }> {
-            if (query.includes("SELECT id, shareId, updatedAt, reports, forJudges FROM notes")) {
+            if (
+              query.includes(
+                "SELECT id, shareId, updatedAt, editHistory, reports, forJudges FROM notes"
+              )
+            ) {
               return {
                 results: [
                   {
                     id: "note-merge-1",
                     shareId: "SHR100",
                     updatedAt: 2000,
+                    editHistory: JSON.stringify([existingEdit]),
                     reports: JSON.stringify([
                       { reportedBy: "Bob", reportedByDeviceId: "dev-bob", reportedAt: 2000 },
                     ]),
@@ -346,6 +365,7 @@ describe("CloudflareD1Adapter - forJudges and reports sync", () => {
                     id: "note-other-session",
                     shareId: "SHR999",
                     updatedAt: 1000,
+                    editHistory: "[]",
                     reports: "[]",
                     forJudges: 0,
                   },
@@ -368,6 +388,7 @@ describe("CloudflareD1Adapter - forJudges and reports sync", () => {
                     deviceId: "dev-alice",
                     createdAt: 1000,
                     updatedAt: 2000,
+                    editHistory: JSON.stringify([existingEdit]),
                     photoIds: "[]",
                     reports: JSON.stringify([
                       { reportedBy: "Bob", reportedByDeviceId: "dev-bob", reportedAt: 2000 },
@@ -394,16 +415,17 @@ describe("CloudflareD1Adapter - forJudges and reports sync", () => {
 
     const adapter = new CloudflareD1Adapter(mockDb as any);
 
-    // 1. Pull parses forJudges as boolean and reports as array
+    // 1. Pull parses editHistory, forJudges, and reports
     const pulled = await adapter.getNotesSince("RE-VRC-26-5000", 0, "SHR100");
     assert.strictEqual(pulled.length, 1);
     assert.strictEqual(pulled[0].forJudges, true);
+    assert.deepStrictEqual(pulled[0].editHistory, [existingEdit]);
     assert.deepStrictEqual(pulled[0].reports, [
       { reportedBy: "Bob", reportedByDeviceId: "dev-bob", reportedAt: 2000 },
     ]);
 
     // 2. Push:
-    //    - note-merge-1 with older updatedAt=1800 and a new Carol report -> emits report-only UPDATE
+    //    - note-merge-1 with older updatedAt=1800 and new Carol edit + report -> emits append-only UPDATE
     //    - note-other-session from SHR100 -> blocked (no statement emitted)
     const pushRes = await adapter.applyNoteChanges(
       "RE-VRC-26-5000",
@@ -419,6 +441,7 @@ describe("CloudflareD1Adapter - forJudges and reports sync", () => {
           deviceId: "dev-alice",
           createdAt: 1000,
           updatedAt: 1800,
+          editHistory: [incomingEdit],
           forJudges: false,
           reports: [{ reportedBy: "Carol", reportedByDeviceId: "dev-carol", reportedAt: 1800 }],
           isDeleted: false,
@@ -435,6 +458,7 @@ describe("CloudflareD1Adapter - forJudges and reports sync", () => {
           deviceId: "dev-intruder",
           createdAt: 1000,
           updatedAt: 9999,
+          editHistory: [incomingEdit],
           forJudges: true,
           reports: [{ reportedBy: "Intruder", reportedByDeviceId: "dev-intruder", reportedAt: 9999 }],
           isDeleted: false,
@@ -449,11 +473,14 @@ describe("CloudflareD1Adapter - forJudges and reports sync", () => {
     assert.strictEqual(batchCalls[0].length, 1);
     const stmt = batchCalls[0][0];
     assert.ok(stmt._query.includes("UPDATE notes"));
-    assert.deepStrictEqual(JSON.parse(stmt._params[0]), [
+    assert.deepStrictEqual(JSON.parse(stmt._params[0]), [incomingEdit, existingEdit]);
+    assert.deepStrictEqual(JSON.parse(stmt._params[1]), [
       { reportedBy: "Carol", reportedByDeviceId: "dev-carol", reportedAt: 1800 },
       { reportedBy: "Bob", reportedByDeviceId: "dev-bob", reportedAt: 2000 },
     ]);
-    assert.strictEqual(stmt._params[1], 6);
-    assert.strictEqual(stmt._params[2], "note-merge-1");
+    assert.strictEqual(stmt._params[2], 6);
+    assert.strictEqual(stmt._params[3], "note-merge-1");
+    assert.strictEqual(stmt._params[4], "SHR100");
+    assert.strictEqual(stmt._params[5], "SHR100");
   });
 });

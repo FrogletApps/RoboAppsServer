@@ -10,11 +10,14 @@ import {
   type ShareParticipant,
 } from "../core/types.js";
 import {
+  mergeNoteEditHistories,
   mergeNoteReports,
   parseForJudges,
+  parseNoteEditHistory,
   parseNoteReports,
   parseOptionalForJudges,
   parsePhotoIds,
+  sanitizeNoteEditHistory,
   sanitizeNoteReports,
   sanitizePhotoIds,
 } from "../core/note-fields.js";
@@ -52,6 +55,7 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
         deviceId TEXT NOT NULL,
         createdAt INTEGER NOT NULL,
         updatedAt INTEGER NOT NULL,
+        editHistory TEXT NOT NULL DEFAULT '[]',
         photoIds TEXT NOT NULL DEFAULT '[]',
         reports TEXT NOT NULL DEFAULT '[]',
         forJudges INTEGER NOT NULL DEFAULT 0,
@@ -102,6 +106,9 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
     if (!noteColumns.some((col) => col.name === "shareId")) {
       this.db.exec("ALTER TABLE notes ADD COLUMN shareId TEXT;");
     }
+    if (!noteColumns.some((col) => col.name === "editHistory")) {
+      this.db.exec("ALTER TABLE notes ADD COLUMN editHistory TEXT NOT NULL DEFAULT '[]';");
+    }
     if (!noteColumns.some((col) => col.name === "photoIds")) {
       this.db.exec("ALTER TABLE notes ADD COLUMN photoIds TEXT NOT NULL DEFAULT '[]';");
     }
@@ -149,6 +156,7 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
       isDeleted: Boolean(r.isDeleted),
       forJudges: parseForJudges(r.forJudges),
       ruleCodes: JSON.parse(r.ruleCodes),
+      editHistory: parseNoteEditHistory(r.editHistory),
       photoIds: parsePhotoIds(r.photoIds),
       reports: parseNoteReports(r.reports),
     }));
@@ -169,11 +177,11 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
     }
 
     const selectExistingStmt = this.db.prepare(
-      "SELECT shareId, updatedAt, reports, forJudges FROM notes WHERE id = ?"
+      "SELECT shareId, updatedAt, editHistory, reports, forJudges FROM notes WHERE id = ?"
     );
     const upsertStmt = this.db.prepare(`
-      INSERT INTO notes (id, sku, shareId, teamNumber, matchId, ruleCodes, severity, notes, refereeName, deviceId, createdAt, updatedAt, photoIds, reports, forJudges, isDeleted, version)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO notes (id, sku, shareId, teamNumber, matchId, ruleCodes, severity, notes, refereeName, deviceId, createdAt, updatedAt, editHistory, photoIds, reports, forJudges, isDeleted, version)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         sku=excluded.sku,
         shareId=COALESCE(notes.shareId, excluded.shareId),
@@ -186,6 +194,7 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
         deviceId=excluded.deviceId,
         createdAt=excluded.createdAt,
         updatedAt=excluded.updatedAt,
+        editHistory=excluded.editHistory,
         photoIds=excluded.photoIds,
         reports=excluded.reports,
         forJudges=CASE WHEN ? = 1 THEN excluded.forJudges ELSE notes.forJudges END,
@@ -194,9 +203,9 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
       WHERE excluded.updatedAt > notes.updatedAt
         AND (notes.shareId IS NULL OR excluded.shareId IS NULL OR notes.shareId = excluded.shareId)
     `);
-    const mergeReportsOnlyStmt = this.db.prepare(`
+    const mergeAppendOnlyStmt = this.db.prepare(`
       UPDATE notes
-      SET reports = ?, version = ?
+      SET editHistory = ?, reports = ?, version = ?
       WHERE id = ?
         AND (shareId IS NULL OR ? IS NULL OR shareId = ?)
     `);
@@ -206,11 +215,18 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
       for (const record of changes) {
         const effectiveShareId = shareId ?? record.shareId ?? null;
         const cleanPhotoIds = sanitizePhotoIds(record.photoIds);
+        const incomingEditHistory = sanitizeNoteEditHistory(record.editHistory);
         const incomingReports = sanitizeNoteReports(record.reports);
         const incomingForJudges = parseOptionalForJudges(record.forJudges);
 
         const existing = selectExistingStmt.get(record.id) as
-          | { shareId: string | null; updatedAt: number; reports: string | null; forJudges: number | null }
+          | {
+              shareId: string | null;
+              updatedAt: number;
+              editHistory: string | null;
+              reports: string | null;
+              forJudges: number | null;
+            }
           | undefined;
 
         if (existing) {
@@ -223,8 +239,11 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
             continue;
           }
 
+          const existingEditHistory = parseNoteEditHistory(existing.editHistory);
+          const { merged: mergedEditHistory, addedNew: addedNewEditHistory } =
+            mergeNoteEditHistories(existingEditHistory, incomingEditHistory);
           const existingReports = parseNoteReports(existing.reports);
-          const { merged: mergedReports, addedNew } = mergeNoteReports(
+          const { merged: mergedReports, addedNew: addedNewReports } = mergeNoteReports(
             existingReports,
             incomingReports
           );
@@ -246,6 +265,7 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
               record.deviceId,
               record.createdAt,
               record.updatedAt,
+              JSON.stringify(mergedEditHistory),
               JSON.stringify(cleanPhotoIds),
               JSON.stringify(mergedReports),
               finalForJudges ? 1 : 0,
@@ -253,9 +273,10 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
               currentMax,
               incomingForJudges !== undefined ? 1 : 0
             );
-          } else if (addedNew) {
+          } else if (addedNewReports || addedNewEditHistory) {
             currentMax += 1;
-            mergeReportsOnlyStmt.run(
+            mergeAppendOnlyStmt.run(
+              JSON.stringify(mergedEditHistory),
               JSON.stringify(mergedReports),
               currentMax,
               record.id,
@@ -279,6 +300,7 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
             record.deviceId,
             record.createdAt,
             record.updatedAt,
+            JSON.stringify(incomingEditHistory),
             JSON.stringify(cleanPhotoIds),
             JSON.stringify(incomingReports),
             finalForJudges ? 1 : 0,

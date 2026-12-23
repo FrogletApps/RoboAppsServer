@@ -347,6 +347,7 @@ describe("LocalSqliteAdapter", () => {
 
     const cols = db.prepare("PRAGMA table_info(notes)").all() as { name: string }[];
     assert.ok(cols.some((c) => c.name === "shareId"));
+    assert.ok(cols.some((c) => c.name === "editHistory"));
     assert.ok(cols.some((c) => c.name === "photoIds"));
     assert.ok(cols.some((c) => c.name === "reports"));
     assert.ok(cols.some((c) => c.name === "forJudges"));
@@ -597,6 +598,177 @@ describe("LocalSqliteAdapter", () => {
     assert.strictEqual(afterIntruder.length, 1);
     assert.strictEqual(afterIntruder[0].notes, "Edited by Alice");
     assert.strictEqual(afterIntruder[0].reports?.length, 2);
+  });
+
+  it("should persist, merge concurrent editHistory entries, and block cross-session injection", async () => {
+    const adapter = new LocalSqliteAdapter(":memory:");
+    await adapter.init();
+
+    const sku = "RE-VRC-26-4003";
+    // 1. Alice creates a note with empty editHistory
+    await adapter.applyNoteChanges(
+      sku,
+      [
+        {
+          id: "hist-note-1",
+          sku,
+          teamNumber: "1114A",
+          matchId: "Q1",
+          ruleCodes: ["<G1>"],
+          severity: "minor",
+          notes: "Initial",
+          refereeName: "Alice",
+          deviceId: "dev-alice",
+          createdAt: 1000,
+          updatedAt: 1000,
+          editHistory: [],
+          forJudges: false,
+          isDeleted: false,
+          version: 0,
+        },
+      ],
+      "SHR_H1"
+    );
+
+    const edit1 = {
+      editedBy: "Bob",
+      editedByDeviceId: "dev-bob",
+      editedAt: 2000,
+      changes: { severity: { from: "minor", to: "major" } },
+    };
+    const edit2 = {
+      editedBy: "Alice",
+      editedByDeviceId: "dev-alice",
+      editedAt: 2500,
+      changes: {
+        notes: { from: "Initial", to: "Alice latest edit" },
+        forJudges: { from: false, to: true },
+      },
+    };
+    const edit3Older = {
+      editedBy: "Carol",
+      editedByDeviceId: "dev-carol",
+      editedAt: 2100,
+      changes: { matchId: { from: "Q1", to: "Q2" } },
+    };
+
+    // 2. Bob edits at t=2000
+    await adapter.applyNoteChanges(
+      sku,
+      [
+        {
+          id: "hist-note-1",
+          sku,
+          teamNumber: "1114A",
+          matchId: "Q1",
+          ruleCodes: ["<G1>"],
+          severity: "major",
+          notes: "Initial",
+          refereeName: "Alice",
+          deviceId: "dev-alice",
+          createdAt: 1000,
+          updatedAt: 2000,
+          editHistory: [edit1],
+          forJudges: false,
+          isDeleted: false,
+          version: 0,
+        },
+      ],
+      "SHR_H1"
+    );
+
+    // 3. Alice concurrently edits at t=2500 with only her edit -> Bob's edit1 must be preserved
+    await adapter.applyNoteChanges(
+      sku,
+      [
+        {
+          id: "hist-note-1",
+          sku,
+          teamNumber: "1114A",
+          matchId: "Q1",
+          ruleCodes: ["<G1>"],
+          severity: "major",
+          notes: "Alice latest edit",
+          refereeName: "Alice",
+          deviceId: "dev-alice",
+          createdAt: 1000,
+          updatedAt: 2500,
+          editHistory: [edit2],
+          forJudges: true,
+          isDeleted: false,
+          version: 0,
+        },
+      ],
+      "SHR_H1"
+    );
+
+    // 4. Carol pushes stale note (updatedAt=2100) with a new editHistory entry -> merges without reverting Alice's text/forJudges
+    const carolRes = await adapter.applyNoteChanges(
+      sku,
+      [
+        {
+          id: "hist-note-1",
+          sku,
+          teamNumber: "1114A",
+          matchId: "Q2",
+          ruleCodes: ["<G1>"],
+          severity: "minor",
+          notes: "Stale Carol text",
+          refereeName: "Alice",
+          deviceId: "dev-alice",
+          createdAt: 1000,
+          updatedAt: 2100,
+          editHistory: [edit3Older],
+          forJudges: false,
+          isDeleted: false,
+          version: 0,
+        },
+      ],
+      "SHR_H1"
+    );
+    assert.strictEqual(carolRes.latestVersion, 4);
+
+    const afterCarol = await adapter.getNotesSince(sku, 3, "SHR_H1");
+    assert.strictEqual(afterCarol.length, 1);
+    assert.strictEqual(afterCarol[0].notes, "Alice latest edit");
+    assert.strictEqual(afterCarol[0].forJudges, true);
+    assert.deepStrictEqual(afterCarol[0].editHistory, [edit1, edit3Older, edit2]);
+
+    // 5. Intruder in another session cannot inject editHistory into SHR_H1
+    await adapter.applyNoteChanges(
+      sku,
+      [
+        {
+          id: "hist-note-1",
+          sku,
+          teamNumber: "1114A",
+          matchId: "Q1",
+          ruleCodes: ["<G1>"],
+          severity: "minor",
+          notes: "Tampered",
+          refereeName: "Intruder",
+          deviceId: "dev-intruder",
+          createdAt: 1000,
+          updatedAt: 9999,
+          editHistory: [
+            {
+              editedBy: "Intruder",
+              editedByDeviceId: "dev-intruder",
+              editedAt: 9999,
+              changes: { notes: { from: "a", to: "b" } },
+            },
+          ],
+          isDeleted: false,
+          version: 0,
+        },
+      ],
+      "SHR_INTRUDER"
+    );
+
+    const finalNotes = await adapter.getNotesSince(sku, 0, "SHR_H1");
+    assert.strictEqual(finalNotes.length, 1);
+    assert.strictEqual(finalNotes[0].notes, "Alice latest edit");
+    assert.strictEqual(finalNotes[0].editHistory?.length, 3);
   });
 
   it("should touch session activity and purge only expired sessions with their notes and photos", async () => {
