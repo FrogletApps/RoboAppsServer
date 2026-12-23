@@ -780,10 +780,20 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
       refereeName: string;
       shareId?: string;
       sku?: string;
+      adminDeviceId?: string;
     }>();
 
-    if (!body.deviceId || !body.refereeName) {
+    const deviceId = typeof body.deviceId === "string" ? body.deviceId.trim() : "";
+    const refereeName = typeof body.refereeName === "string" ? body.refereeName.trim() : "";
+
+    if (!deviceId || !refereeName) {
       return c.json({ error: "Missing required fields: deviceId, refereeName" }, 400);
+    }
+
+    const hasAdminDeviceId = body.adminDeviceId !== undefined;
+    const adminDeviceId = typeof body.adminDeviceId === "string" ? body.adminDeviceId.trim() : "";
+    if (hasAdminDeviceId && !adminDeviceId) {
+      return c.json({ error: "Invalid adminDeviceId" }, 400);
     }
 
     const storage = c.get("storage");
@@ -791,7 +801,59 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
     const sessionRetentionDays = resolveSessionRetentionDays(c.env?.SESSION_RETENTION_DAYS);
     let targetShareId = body.shareId?.trim().toUpperCase();
 
-    if (targetShareId) {
+    if (hasAdminDeviceId) {
+      if (!targetShareId && body.sku) {
+        const rawActive = await storage.getActiveSharesForSku(body.sku);
+        const active = await filterActiveShares(storage, photoStore, rawActive, sessionRetentionDays);
+        const matchingSession = active.find(
+          (s) =>
+            s.adminDeviceId === adminDeviceId &&
+            (s.adminDeviceId === deviceId || s.participants.some((p) => p.deviceId === deviceId))
+        );
+        if (matchingSession) {
+          targetShareId = matchingSession.id;
+        } else {
+          const targetInOtherSession = active.some(
+            (s) => s.adminDeviceId === deviceId || s.participants.some((p) => p.deviceId === deviceId)
+          );
+          if (targetInOtherSession) {
+            return c.json({ error: "Only the session admin can rename other participants" }, 403);
+          }
+          return c.json({ error: "Share session not found" }, 404);
+        }
+      }
+
+      if (!targetShareId) {
+        return c.json({ error: "Missing required field: shareId" }, 400);
+      }
+
+      const existing = await storage.getShareSession(targetShareId);
+      if (!existing) {
+        return c.json({ error: "Share session not found" }, 404);
+      }
+
+      if (await expireSessionIfNeeded(storage, photoStore, existing, sessionRetentionDays)) {
+        return c.json(
+          { error: "Share session has expired due to inactivity", expired: true, ended: true },
+          410
+        );
+      }
+
+      if (body.sku && existing.sku.trim().toUpperCase() !== body.sku.trim().toUpperCase()) {
+        return c.json({ error: "Share session does not match event SKU" }, 403);
+      }
+
+      if (existing.adminDeviceId !== adminDeviceId) {
+        return c.json({ error: "Only the session admin can rename other participants" }, 403);
+      }
+
+      if (
+        existing.adminDeviceId !== deviceId &&
+        !existing.participants.some((p) => p.deviceId === deviceId)
+      ) {
+        return c.json({ error: "Participant not found in share session" }, 404);
+      }
+    } else if (targetShareId) {
       const existing = await storage.getShareSession(targetShareId);
       if (existing && (await expireSessionIfNeeded(storage, photoStore, existing, sessionRetentionDays))) {
         return c.json(
@@ -803,7 +865,7 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
       const rawActive = await storage.getActiveSharesForSku(body.sku);
       const active = await filterActiveShares(storage, photoStore, rawActive, sessionRetentionDays);
       const memberSession = active.find(
-        (s) => s.adminDeviceId === body.deviceId || s.participants.some((p) => p.deviceId === body.deviceId)
+        (s) => s.adminDeviceId === deviceId || s.participants.some((p) => p.deviceId === deviceId)
       );
       if (!memberSession) {
         return c.json({
@@ -817,15 +879,15 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
 
     const updatedSessions = (
       await storage.updateParticipantName(
-        body.deviceId,
-        body.refereeName.trim(),
+        deviceId,
+        refereeName,
         targetShareId
       )
     )
       .filter(
         (s) =>
           !isSessionExpired(s, sessionRetentionDays) &&
-          (s.adminDeviceId === body.deviceId || s.participants.some((p) => p.deviceId === body.deviceId))
+          (s.adminDeviceId === deviceId || s.participants.some((p) => p.deviceId === deviceId))
       )
       .map((s) => withSessionExpiry(s, sessionRetentionDays));
 

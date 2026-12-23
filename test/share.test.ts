@@ -619,6 +619,160 @@ describe("Secure Share Server Endpoints", () => {
     assert.deepStrictEqual(adminP.previousNames, ["Alice Initial"]);
   });
 
+  it("POST /api/share/update-name authorizes adminDeviceId for admin renames and rejects unauthorized/invalid requests", async () => {
+    const storage = new MockShareStorageAdapter();
+    const app = createSyncApp(storage);
+
+    const createRes = await app.request("/api/share/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sku: "RE-VRC-24-1234",
+        adminDeviceId: "dev-admin-1",
+        adminRefereeName: "Alice Head Ref",
+      }),
+    });
+    const { session } = await createRes.json();
+
+    await app.request("/api/share/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        deviceId: "dev-member-2",
+        refereeName: "Bob Field Ref",
+      }),
+    });
+
+    // Blank adminDeviceId -> 400
+    const blankAdminRes = await app.request("/api/share/update-name", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        deviceId: "dev-member-2",
+        refereeName: "Bob Renamed",
+        adminDeviceId: "   ",
+      }),
+    });
+    assert.strictEqual(blankAdminRes.status, 400);
+
+    // Missing shareId and sku with adminDeviceId -> 400
+    const missingShareRes = await app.request("/api/share/update-name", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        deviceId: "dev-member-2",
+        refereeName: "Bob Renamed",
+        adminDeviceId: "dev-admin-1",
+      }),
+    });
+    assert.strictEqual(missingShareRes.status, 400);
+
+    // Non-admin member passing own adminDeviceId -> 403 and name unchanged
+    const nonAdminRes = await app.request("/api/share/update-name", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        deviceId: "dev-admin-1",
+        refereeName: "Hijacked Name",
+        adminDeviceId: "dev-member-2",
+      }),
+    });
+    assert.strictEqual(nonAdminRes.status, 403);
+    assert.strictEqual(storage.shareSessions[0].adminRefereeName, "Alice Head Ref");
+
+    // Outsider passing adminDeviceId with sku only -> 403
+    const outsiderSkuRes = await app.request("/api/share/update-name", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sku: "RE-VRC-24-1234",
+        deviceId: "dev-member-2",
+        refereeName: "Hijacked Bob",
+        adminDeviceId: "dev-outsider",
+      }),
+    });
+    assert.strictEqual(outsiderSkuRes.status, 403);
+
+    // Mismatched SKU with shareId -> 403
+    const wrongSkuRes = await app.request("/api/share/update-name", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        sku: "OTHER-SKU",
+        deviceId: "dev-member-2",
+        refereeName: "Bob Renamed",
+        adminDeviceId: "dev-admin-1",
+      }),
+    });
+    assert.strictEqual(wrongSkuRes.status, 403);
+
+    // Unknown shareId -> 404
+    const unknownShareRes = await app.request("/api/share/update-name", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: "NOPE99",
+        deviceId: "dev-member-2",
+        refereeName: "Bob Renamed",
+        adminDeviceId: "dev-admin-1",
+      }),
+    });
+    assert.strictEqual(unknownShareRes.status, 404);
+
+    // Target participant not in share session -> 404
+    const unknownTargetRes = await app.request("/api/share/update-name", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        deviceId: "dev-ghost",
+        refereeName: "Ghost",
+        adminDeviceId: "dev-admin-1",
+      }),
+    });
+    assert.strictEqual(unknownTargetRes.status, 404);
+
+    // Authorized admin renames member -> 200 and records previousNames
+    const authorizedRes = await app.request("/api/share/update-name", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        deviceId: "dev-member-2",
+        refereeName: "Bob Scorekeeper",
+        adminDeviceId: "dev-admin-1",
+      }),
+    });
+    assert.strictEqual(authorizedRes.status, 200);
+    const authorizedJson = await authorizedRes.json();
+    const renamedMember = authorizedJson.session.participants.find(
+      (p: any) => p.deviceId === "dev-member-2"
+    );
+    assert.strictEqual(renamedMember.refereeName, "Bob Scorekeeper");
+    assert.deepStrictEqual(renamedMember.previousNames, ["Bob Field Ref"]);
+
+    // Expired session -> 410
+    storage.shareSessions[0].updatedAt = Date.now() - 31 * 24 * 60 * 60 * 1000;
+    const expiredRes = await app.request("/api/share/update-name", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        deviceId: "dev-member-2",
+        refereeName: "Too Late",
+        adminDeviceId: "dev-admin-1",
+      }),
+    });
+    assert.strictEqual(expiredRes.status, 410);
+    const expiredJson = await expiredRes.json();
+    assert.strictEqual(expiredJson.expired, true);
+    assert.strictEqual(expiredJson.ended, true);
+  });
+
   it("POST /api/share/leave returns 400 when missing required fields", async () => {
     const storage = new MockShareStorageAdapter();
     const app = createSyncApp(storage);
