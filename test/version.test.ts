@@ -11,6 +11,7 @@ import { DEFAULT_SERVER_NAME, resolveServerName, SERVER_VERSION } from "../src/c
 import {
   bumpVersionFiles,
   computeNextVersion,
+  getGitCommitCount,
   isVersionBumpSkipped,
   runBumpCli,
 } from "../scripts/bump-version.mjs";
@@ -50,16 +51,36 @@ describe("Server Version Endpoints, Name Override & Headers", () => {
     assert.match(SERVER_VERSION, /^v\d{4}\.(?:[1-9]|1[0-2])\.(?:[1-9]|[12]\d|3[01])\+[1-9]\d*$/);
   });
 
-  it("computeNextVersion sets unpadded YYYY.M.D+1 on new date and increments +N on same date", () => {
+  it("getGitCommitCount returns commit count for a git repo and null outside a git repo", () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const count = getGitCommitCount(repoRoot);
+    assert.strictEqual(typeof count, "number");
+    assert.ok(Number.isInteger(count) && count >= 1);
+
+    const tempRoot = mkdtempSync(path.join(tmpdir(), "roboapps-nogit-"));
+    try {
+      assert.strictEqual(getGitCommitCount(tempRoot), null);
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("computeNextVersion uses explicit buildNumber when provided and increments monotonically without it", () => {
+    const dec23 = new Date(2026, 11, 23); // December 23, 2026
     const jan5 = new Date(2027, 0, 5); // January 5, 2027 (single-digit month & day)
+
+    // With explicit buildNumber (Git commit count)
+    assert.strictEqual(computeNextVersion("2026.12.23+1", dec23, { buildNumber: 82 }), "2026.12.23+82");
+    assert.strictEqual(computeNextVersion("2026.12.23+82", jan5, { buildNumber: 90 }), "2027.1.5+90");
+    assert.strictEqual(computeNextVersion("1.0.0", jan5, { buildNumber: 42 }), "2027.1.5+42");
+
+    // Fallback when buildNumber is omitted or null: keeps incrementing +N across dates
     assert.strictEqual(computeNextVersion("1.0.0", jan5), "2027.1.5+1");
-    assert.strictEqual(computeNextVersion("2027.1.4+3", jan5), "2027.1.5+1");
+    assert.strictEqual(computeNextVersion("2027.1.4+3", jan5), "2027.1.5+4");
+    assert.strictEqual(computeNextVersion("2026.11.26+82", jan5, { buildNumber: null }), "2027.1.5+83");
     assert.strictEqual(computeNextVersion("2027.1.5+1", jan5), "2027.1.5+2");
     assert.strictEqual(computeNextVersion("2027.1.5+9", jan5), "2027.1.5+10");
     assert.strictEqual(computeNextVersion("v2027.1.5+2", jan5), "2027.1.5+3");
-
-    const nov26 = new Date(2026, 10, 26); // November 26, 2026
-    assert.strictEqual(computeNextVersion("2026.11.26+1", nov26), "2026.11.26+2");
   });
 
   it("bumpVersionFiles updates package.json, package-lock.json, and src/core/version.ts together", () => {
@@ -91,27 +112,27 @@ describe("Server Version Endpoints, Name Override & Headers", () => {
       );
 
       const nov26 = new Date(2026, 10, 26);
-      const res1 = bumpVersionFiles(tempRoot, nov26);
+      const res1 = bumpVersionFiles(tempRoot, nov26, { buildNumber: 82 });
       assert.deepStrictEqual(res1, {
         previousVersion: "2026.11.26+1",
-        nextVersion: "2026.11.26+2",
-        serverVersion: "v2026.11.26+2",
+        nextVersion: "2026.11.26+82",
+        serverVersion: "v2026.11.26+82",
       });
 
       const pkg1 = JSON.parse(readFileSync(path.join(tempRoot, "package.json"), "utf8"));
       const lock1 = JSON.parse(readFileSync(path.join(tempRoot, "package-lock.json"), "utf8"));
       const ts1 = readFileSync(path.join(tempRoot, "src", "core", "version.ts"), "utf8");
-      assert.strictEqual(pkg1.version, "2026.11.26+2");
-      assert.strictEqual(lock1.version, "2026.11.26+2");
-      assert.strictEqual(lock1.packages[""].version, "2026.11.26+2");
-      assert.ok(ts1.includes('export const SERVER_VERSION = "v2026.11.26+2";'));
+      assert.strictEqual(pkg1.version, "2026.11.26+82");
+      assert.strictEqual(lock1.version, "2026.11.26+82");
+      assert.strictEqual(lock1.packages[""].version, "2026.11.26+82");
+      assert.ok(ts1.includes('export const SERVER_VERSION = "v2026.11.26+82";'));
 
       const jan5 = new Date(2027, 0, 5);
-      const res2 = bumpVersionFiles(tempRoot, jan5);
+      const res2 = bumpVersionFiles(tempRoot, jan5, { buildNumber: null });
       assert.deepStrictEqual(res2, {
-        previousVersion: "2026.11.26+2",
-        nextVersion: "2027.1.5+1",
-        serverVersion: "v2027.1.5+1",
+        previousVersion: "2026.11.26+82",
+        nextVersion: "2027.1.5+83",
+        serverVersion: "v2027.1.5+83",
       });
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
@@ -169,19 +190,19 @@ describe("Server Version Endpoints, Name Override & Headers", () => {
       assert.deepStrictEqual(forcedRes, {
         skipped: false,
         previousVersion: "2026.11.26+1",
-        nextVersion: "2026.11.29+1",
-        serverVersion: "v2026.11.29+1",
+        nextVersion: "2026.11.29+2",
+        serverVersion: "v2026.11.29+2",
       });
       assert.strictEqual(
         JSON.parse(readFileSync(path.join(tempRoot, "package.json"), "utf8")).version,
-        "2026.11.29+1"
+        "2026.11.29+2"
       );
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
     }
   });
 
-  it("bump-version.mjs CLI increments consecutive builds on today's date and respects SKIP_VERSION_BUMP", () => {
+  it("bump-version.mjs CLI falls back to monotonic increment outside git and respects SKIP_VERSION_BUMP", () => {
     const tempRoot = mkdtempSync(path.join(tmpdir(), "roboapps-bump-exec-"));
     const scriptPath = fileURLToPath(new URL("../scripts/bump-version.mjs", import.meta.url));
     try {
@@ -205,18 +226,18 @@ describe("Server Version Endpoints, Name Override & Headers", () => {
       execFileSync(process.execPath, [scriptPath, "--root", tempRoot], { env: cleanEnv });
       assert.strictEqual(
         JSON.parse(readFileSync(path.join(tempRoot, "package.json"), "utf8")).version,
-        `${today}+1`
+        `${today}+2`
       );
       assert.ok(
         readFileSync(path.join(tempRoot, "src", "core", "version.ts"), "utf8").includes(
-          `export const SERVER_VERSION = "v${today}+1";`
+          `export const SERVER_VERSION = "v${today}+2";`
         )
       );
 
       execFileSync(process.execPath, [scriptPath, "--root", tempRoot], { env: cleanEnv });
       assert.strictEqual(
         JSON.parse(readFileSync(path.join(tempRoot, "package.json"), "utf8")).version,
-        `${today}+2`
+        `${today}+3`
       );
 
       execFileSync(process.execPath, [scriptPath, "--root", tempRoot], {
@@ -224,7 +245,78 @@ describe("Server Version Endpoints, Name Override & Headers", () => {
       });
       assert.strictEqual(
         JSON.parse(readFileSync(path.join(tempRoot, "package.json"), "utf8")).version,
+        `${today}+3`
+      );
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("bump-version.mjs CLI uses Git commit count when run inside a Git repository", () => {
+    const tempRoot = mkdtempSync(path.join(tmpdir(), "roboapps-bump-git-"));
+    const scriptPath = fileURLToPath(new URL("../scripts/bump-version.mjs", import.meta.url));
+    try {
+      mkdirSync(path.join(tempRoot, "src", "core"), { recursive: true });
+      writeFileSync(
+        path.join(tempRoot, "package.json"),
+        JSON.stringify({ name: "roboapps-server", version: "2020.1.1+1" }, null, 2) + "\n",
+        "utf8"
+      );
+      writeFileSync(
+        path.join(tempRoot, "src", "core", "version.ts"),
+        'export const SERVER_VERSION = "v2020.1.1+1";\n',
+        "utf8"
+      );
+
+      const gitCommit = (message: string) => {
+        execFileSync(
+          "git",
+          [
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            message,
+          ],
+          { cwd: tempRoot, stdio: "ignore" }
+        );
+      };
+
+      execFileSync("git", ["init"], { cwd: tempRoot, stdio: "ignore" });
+      gitCommit("First commit");
+      gitCommit("Second commit");
+
+      const now = new Date();
+      const today = `${now.getFullYear()}.${now.getMonth() + 1}.${now.getDate()}`;
+      const cleanEnv = { ...process.env };
+      delete cleanEnv.SKIP_VERSION_BUMP;
+
+      execFileSync(process.execPath, [scriptPath, "--root", tempRoot], { env: cleanEnv });
+      assert.strictEqual(
+        JSON.parse(readFileSync(path.join(tempRoot, "package.json"), "utf8")).version,
         `${today}+2`
+      );
+      assert.ok(
+        readFileSync(path.join(tempRoot, "src", "core", "version.ts"), "utf8").includes(
+          `export const SERVER_VERSION = "v${today}+2";`
+        )
+      );
+
+      gitCommit("Third commit");
+      execFileSync(process.execPath, [scriptPath, "--root", tempRoot], { env: cleanEnv });
+      assert.strictEqual(
+        JSON.parse(readFileSync(path.join(tempRoot, "package.json"), "utf8")).version,
+        `${today}+3`
+      );
+      assert.ok(
+        readFileSync(path.join(tempRoot, "src", "core", "version.ts"), "utf8").includes(
+          `export const SERVER_VERSION = "v${today}+3";`
+        )
       );
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });

@@ -1,19 +1,50 @@
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 /**
- * Computes the next unpadded CalVer+build version (e.g., "2026.11.26+1", "2027.1.5+1").
- * - If currentVersion matches today's local date (`YYYY.M.D+N`), increments N to N + 1.
- * - Otherwise returns `YYYY.M.D+1`.
+ * Returns the Git commit count for `cwd` (`git rev-list --count HEAD`),
+ * or `null` when Git is unavailable or `cwd` is not a Git repository.
  */
-export function computeNextVersion(currentVersion, now = new Date()) {
-  const datePart = `${now.getFullYear()}.${now.getMonth() + 1}.${now.getDate()}`;
-  const cleanCurrent = typeof currentVersion === "string" ? currentVersion.trim().replace(/^v/i, "") : "";
-  const match = cleanCurrent.match(/^(\d{4}\.(?:[1-9]|1[0-2])\.(?:[1-9]|[12]\d|3[01]))\+([1-9]\d*)$/);
+export function getGitCommitCount(cwd) {
+  try {
+    const output = execFileSync("git", ["rev-list", "--count", "HEAD"], {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (/^[1-9]\d*$/.test(output)) {
+      return Number.parseInt(output, 10);
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
-  if (match && match[1] === datePart) {
-    const nextBuild = Number.parseInt(match[2], 10) + 1;
+/**
+ * Computes the next unpadded CalVer+build version (e.g., "2026.12.23+82", "2027.1.5+90").
+ * - When `options.buildNumber` is a positive integer (e.g. Git commit count), returns `YYYY.M.D+<buildNumber>`.
+ * - Otherwise (e.g. Git unavailable in Docker), increments the existing `+N` build number
+ *   monotonically across dates, or defaults to `YYYY.M.D+1` if `currentVersion` is not CalVer+build.
+ */
+export function computeNextVersion(currentVersion, now = new Date(), options = {}) {
+  const datePart = `${now.getFullYear()}.${now.getMonth() + 1}.${now.getDate()}`;
+  const providedBuildNumber = options?.buildNumber;
+  if (
+    typeof providedBuildNumber === "number" &&
+    Number.isInteger(providedBuildNumber) &&
+    providedBuildNumber >= 1
+  ) {
+    return `${datePart}+${providedBuildNumber}`;
+  }
+
+  const cleanCurrent = typeof currentVersion === "string" ? currentVersion.trim().replace(/^v/i, "") : "";
+  const match = cleanCurrent.match(/^\d{4}\.(?:[1-9]|1[0-2])\.(?:[1-9]|[12]\d|3[01])\+([1-9]\d*)$/);
+
+  if (match) {
+    const nextBuild = Number.parseInt(match[1], 10) + 1;
     return `${datePart}+${nextBuild}`;
   }
 
@@ -31,13 +62,15 @@ function writeJsonPreservingEol(filePath, data, originalText) {
   writeFileSync(filePath, formatted, "utf8");
 }
 
-export function bumpVersionFiles(rootDir, now = new Date()) {
+export function bumpVersionFiles(rootDir, now = new Date(), options = {}) {
   const pkgPath = path.join(rootDir, "package.json");
   const pkgRaw = readFileSync(pkgPath, "utf8");
   const pkg = JSON.parse(pkgRaw);
 
   const previousVersion = pkg.version;
-  const nextVersion = computeNextVersion(previousVersion, now);
+  const buildNumber =
+    options?.buildNumber !== undefined ? options.buildNumber : getGitCommitCount(rootDir);
+  const nextVersion = computeNextVersion(previousVersion, now, { buildNumber });
   const serverVersion = `v${nextVersion}`;
 
   pkg.version = nextVersion;
@@ -80,6 +113,7 @@ export function runBumpCli({
   env = process.env,
   defaultRootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."),
   now = new Date(),
+  buildNumber,
   log = console.log,
 } = {}) {
   const force = argv.includes("--force");
@@ -99,7 +133,8 @@ export function runBumpCli({
     return { skipped: true };
   }
 
-  const { previousVersion, nextVersion, serverVersion } = bumpVersionFiles(rootDir, now);
+  const bumpOptions = buildNumber !== undefined ? { buildNumber } : {};
+  const { previousVersion, nextVersion, serverVersion } = bumpVersionFiles(rootDir, now, bumpOptions);
   log(`Bumped version: ${previousVersion} -> ${nextVersion} (${serverVersion})`);
   return { skipped: false, previousVersion, nextVersion, serverVersion };
 }

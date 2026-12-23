@@ -32,13 +32,13 @@ npm run dev:cf
 
 ### Build & Test
 ```bash
-# Typecheck, run tests, automatically increment version (YYYY.M.D+N), and compile Node.js bundle
+# Typecheck, run tests, automatically update version (YYYY.M.D+<git_commit_count>), and compile Node.js bundle
 ./scripts/build.ps1   # Windows (PowerShell)
 ./scripts/build.sh    # Linux / macOS
 ```
 
 ### Automatic Versioning (`YYYY.M.D+N`)
-Builds (`npm run build:node`, `./scripts/build.ps1`, `./scripts/build.sh`) and deploys (`npm run deploy:cf:test`, `npm run deploy:cf:live`, `./scripts/deploy.ps1`, `./scripts/deploy.sh`) automatically increment the version using the current date and daily build count (`YYYY.M.D+1` on a new date, incrementing `+N` on subsequent builds the same day), keeping `package.json`, `package-lock.json`, and `src/core/version.ts` in sync.
+Builds (`npm run build:node`, `./scripts/build.ps1`, `./scripts/build.sh`) and deploys (`npm run deploy:cf:test`, `npm run deploy:cf:live`, `./scripts/deploy.ps1`, `./scripts/deploy.sh`) automatically update the version using the current date and Git commit count (`YYYY.M.D+<git_commit_count>`, matching RoboRef), and fall back to monotonically incrementing `+N` across dates when Git is unavailable (e.g., Docker builds), keeping `package.json`, `package-lock.json`, and `src/core/version.ts` in sync.
 
 ```bash
 # Manually force a version bump
