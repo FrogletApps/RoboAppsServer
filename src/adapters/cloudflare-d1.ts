@@ -8,6 +8,7 @@ import {
   type NoteReportEntry,
   type PurgeExpiredSessionsResult,
   type ShareSessionRecord,
+  type ShareSessionSettingsUpdate,
   type ShareParticipant,
 } from "../core/types.js";
 import {
@@ -79,7 +80,8 @@ export class CloudflareD1Adapter implements StorageAdapter {
             adminRefereeName TEXT NOT NULL,
             createdAt INTEGER NOT NULL,
             updatedAt INTEGER NOT NULL,
-            participantsJson TEXT NOT NULL
+            participantsJson TEXT NOT NULL,
+            escalateToDqThreshold INTEGER
           )
         `),
         this.db.prepare(`
@@ -151,6 +153,22 @@ export class CloudflareD1Adapter implements StorageAdapter {
       await this.db
         .prepare("CREATE INDEX IF NOT EXISTS idx_share_sessions_updated ON share_sessions (updatedAt)")
         .run();
+
+      // Idempotent migration for existing databases missing escalateToDqThreshold on share_sessions
+      const { results: shareColumns } = await this.db
+        .prepare("PRAGMA table_info(share_sessions)")
+        .all<{ name: string }>();
+      if (!shareColumns?.some((col) => col.name === "escalateToDqThreshold")) {
+        try {
+          await this.db
+            .prepare("ALTER TABLE share_sessions ADD COLUMN escalateToDqThreshold INTEGER")
+            .run();
+        } catch (migrationError: any) {
+          if (!String(migrationError?.message || "").toLowerCase().includes("duplicate column")) {
+            throw migrationError;
+          }
+        }
+      }
 
       this.initialized = true;
     } catch (e) {
@@ -413,6 +431,11 @@ export class CloudflareD1Adapter implements StorageAdapter {
   }
 
   private mapShareRow(row: any): ShareSessionRecord {
+    const rawThreshold = row.escalateToDqThreshold;
+    const hasThreshold =
+      rawThreshold !== undefined &&
+      rawThreshold !== null &&
+      Number.isFinite(Number(rawThreshold));
     return {
       id: row.id,
       sku: row.sku,
@@ -420,20 +443,22 @@ export class CloudflareD1Adapter implements StorageAdapter {
       adminRefereeName: row.adminRefereeName,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
+      ...(hasThreshold ? { escalateToDqThreshold: Number(rawThreshold) } : {}),
       participants: JSON.parse(row.participantsJson || "[]"),
     };
   }
 
   async createShareSession(session: ShareSessionRecord): Promise<ShareSessionRecord> {
     await this.db.prepare(`
-      INSERT INTO share_sessions (id, sku, adminDeviceId, adminRefereeName, createdAt, updatedAt, participantsJson)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO share_sessions (id, sku, adminDeviceId, adminRefereeName, createdAt, updatedAt, participantsJson, escalateToDqThreshold)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         sku=excluded.sku,
         adminDeviceId=excluded.adminDeviceId,
         adminRefereeName=excluded.adminRefereeName,
         updatedAt=excluded.updatedAt,
-        participantsJson=excluded.participantsJson
+        participantsJson=excluded.participantsJson,
+        escalateToDqThreshold=excluded.escalateToDqThreshold
     `).bind(
       session.id,
       session.sku,
@@ -441,8 +466,29 @@ export class CloudflareD1Adapter implements StorageAdapter {
       session.adminRefereeName,
       session.createdAt,
       session.updatedAt,
-      JSON.stringify(session.participants)
+      JSON.stringify(session.participants),
+      session.escalateToDqThreshold ?? null
     ).run();
+
+    return session;
+  }
+
+  async updateShareSettings(
+    shareId: string,
+    settings: ShareSessionSettingsUpdate
+  ): Promise<ShareSessionRecord | null> {
+    const session = await this.getShareSession(shareId);
+    if (!session) return null;
+
+    if (settings.escalateToDqThreshold !== undefined) {
+      session.escalateToDqThreshold = settings.escalateToDqThreshold;
+    }
+    session.updatedAt = Date.now();
+
+    await this.db
+      .prepare("UPDATE share_sessions SET escalateToDqThreshold = ?, updatedAt = ? WHERE id = ?")
+      .bind(session.escalateToDqThreshold ?? null, session.updatedAt, shareId)
+      .run();
 
     return session;
   }

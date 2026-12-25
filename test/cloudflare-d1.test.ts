@@ -484,3 +484,119 @@ describe("CloudflareD1Adapter - editHistory, forJudges, and reports sync", () =>
     assert.strictEqual(stmt._params[5], "SHR100");
   });
 });
+
+describe("CloudflareD1Adapter - escalateToDqThreshold migration and updateShareSettings", () => {
+  it("should add missing escalateToDqThreshold column on share_sessions during init migration", async () => {
+    const executedQueries: string[] = [];
+    const mockDb = {
+      prepare(query: string) {
+        return {
+          bind() {
+            return this;
+          },
+          async all<T = any>(): Promise<{ results: T[] }> {
+            if (query.includes("PRAGMA table_info(share_sessions)")) {
+              return {
+                results: [
+                  { name: "id" },
+                  { name: "sku" },
+                  { name: "participantsJson" },
+                ] as T[],
+              };
+            }
+            return { results: [] };
+          },
+          async run() {
+            executedQueries.push(query);
+            return { success: true };
+          },
+        };
+      },
+      async batch(statements: any[]) {
+        return statements.map(() => ({ success: true }));
+      },
+    };
+
+    const adapter = new CloudflareD1Adapter(mockDb as any);
+    await adapter.init();
+
+    assert.ok(
+      executedQueries.some((q) =>
+        q.includes("ALTER TABLE share_sessions ADD COLUMN escalateToDqThreshold INTEGER")
+      )
+    );
+  });
+
+  it("should round-trip escalateToDqThreshold (including 0) and update via updateShareSettings", async () => {
+    const runs: { query: string; params: any[] }[] = [];
+    let storedRow: any = null;
+
+    const mockDb = {
+      prepare(query: string) {
+        const boundParams: any[] = [];
+        return {
+          bind(...params: any[]) {
+            boundParams.push(...params);
+            return this;
+          },
+          async first<T = any>(): Promise<T | null> {
+            if (query.includes("SELECT * FROM share_sessions WHERE id = ?")) {
+              return storedRow && storedRow.id === boundParams[0] ? (storedRow as T) : null;
+            }
+            return null;
+          },
+          async run() {
+            runs.push({ query, params: [...boundParams] });
+            if (query.includes("INSERT INTO share_sessions")) {
+              storedRow = {
+                id: boundParams[0],
+                sku: boundParams[1],
+                adminDeviceId: boundParams[2],
+                adminRefereeName: boundParams[3],
+                createdAt: boundParams[4],
+                updatedAt: boundParams[5],
+                participantsJson: boundParams[6],
+                escalateToDqThreshold: boundParams[7],
+              };
+            } else if (query.includes("UPDATE share_sessions SET escalateToDqThreshold = ?")) {
+              if (storedRow && storedRow.id === boundParams[2]) {
+                storedRow.escalateToDqThreshold = boundParams[0];
+                storedRow.updatedAt = boundParams[1];
+              }
+            }
+            return { success: true };
+          },
+        };
+      },
+    };
+
+    const adapter = new CloudflareD1Adapter(mockDb as any);
+    await adapter.createShareSession({
+      id: "D1DQ1",
+      sku: "RE-VRC-26-1000",
+      adminDeviceId: "dev-1",
+      adminRefereeName: "Alice",
+      createdAt: 1000,
+      updatedAt: 1000,
+      escalateToDqThreshold: 0,
+      participants: [{ deviceId: "dev-1", refereeName: "Alice", role: "admin", joinedAt: 1000 }],
+    });
+
+    const loadedZero = await adapter.getShareSession("D1DQ1");
+    assert.strictEqual(loadedZero?.escalateToDqThreshold, 0);
+
+    const updated = await adapter.updateShareSettings("D1DQ1", { escalateToDqThreshold: 6 });
+    assert.strictEqual(updated?.escalateToDqThreshold, 6);
+    assert.strictEqual((await adapter.getShareSession("D1DQ1"))?.escalateToDqThreshold, 6);
+    assert.ok(
+      runs.some(
+        (r) =>
+          r.query.includes("UPDATE share_sessions SET escalateToDqThreshold = ?, updatedAt = ? WHERE id = ?") &&
+          r.params[0] === 6 &&
+          r.params[2] === "D1DQ1"
+      )
+    );
+
+    assert.strictEqual(await adapter.updateShareSettings("MISSING", { escalateToDqThreshold: 4 }), null);
+  });
+});

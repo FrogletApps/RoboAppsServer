@@ -7,6 +7,7 @@ import {
   type NotePhotoMeta,
   type PurgeExpiredSessionsResult,
   type ShareSessionRecord,
+  type ShareSessionSettingsUpdate,
   type ShareParticipant,
 } from "../core/types.js";
 import {
@@ -72,7 +73,8 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
         adminRefereeName TEXT NOT NULL,
         createdAt INTEGER NOT NULL,
         updatedAt INTEGER NOT NULL,
-        participantsJson TEXT NOT NULL
+        participantsJson TEXT NOT NULL,
+        escalateToDqThreshold INTEGER
       );
 
       CREATE INDEX IF NOT EXISTS idx_share_sessions_sku ON share_sessions (sku);
@@ -119,6 +121,12 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
       this.db.exec("ALTER TABLE notes ADD COLUMN forJudges INTEGER NOT NULL DEFAULT 0;");
     }
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_notes_share_ver ON notes (sku, shareId, version);");
+
+    // Idempotent migration for existing databases missing escalateToDqThreshold on share_sessions
+    const shareColumns = this.db.prepare("PRAGMA table_info(share_sessions)").all() as { name: string }[];
+    if (!shareColumns.some((col) => col.name === "escalateToDqThreshold")) {
+      this.db.exec("ALTER TABLE share_sessions ADD COLUMN escalateToDqThreshold INTEGER;");
+    }
   }
 
   async getEvent(sku: string): Promise<EventRecord | null> {
@@ -320,6 +328,11 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
   }
 
   private mapShareRow(row: any): ShareSessionRecord {
+    const rawThreshold = row.escalateToDqThreshold;
+    const hasThreshold =
+      rawThreshold !== undefined &&
+      rawThreshold !== null &&
+      Number.isFinite(Number(rawThreshold));
     return {
       id: row.id,
       sku: row.sku,
@@ -327,20 +340,22 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
       adminRefereeName: row.adminRefereeName,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
+      ...(hasThreshold ? { escalateToDqThreshold: Number(rawThreshold) } : {}),
       participants: JSON.parse(row.participantsJson || "[]"),
     };
   }
 
   async createShareSession(session: ShareSessionRecord): Promise<ShareSessionRecord> {
     const stmt = this.db.prepare(`
-      INSERT INTO share_sessions (id, sku, adminDeviceId, adminRefereeName, createdAt, updatedAt, participantsJson)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO share_sessions (id, sku, adminDeviceId, adminRefereeName, createdAt, updatedAt, participantsJson, escalateToDqThreshold)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         sku=excluded.sku,
         adminDeviceId=excluded.adminDeviceId,
         adminRefereeName=excluded.adminRefereeName,
         updatedAt=excluded.updatedAt,
-        participantsJson=excluded.participantsJson
+        participantsJson=excluded.participantsJson,
+        escalateToDqThreshold=excluded.escalateToDqThreshold
     `);
     stmt.run(
       session.id,
@@ -349,8 +364,28 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
       session.adminRefereeName,
       session.createdAt,
       session.updatedAt,
-      JSON.stringify(session.participants)
+      JSON.stringify(session.participants),
+      session.escalateToDqThreshold ?? null
     );
+    return session;
+  }
+
+  async updateShareSettings(
+    shareId: string,
+    settings: ShareSessionSettingsUpdate
+  ): Promise<ShareSessionRecord | null> {
+    const session = await this.getShareSession(shareId);
+    if (!session) return null;
+
+    if (settings.escalateToDqThreshold !== undefined) {
+      session.escalateToDqThreshold = settings.escalateToDqThreshold;
+    }
+    session.updatedAt = Date.now();
+
+    this.db
+      .prepare("UPDATE share_sessions SET escalateToDqThreshold = ?, updatedAt = ? WHERE id = ?")
+      .run(session.escalateToDqThreshold ?? null, session.updatedAt, shareId);
+
     return session;
   }
 

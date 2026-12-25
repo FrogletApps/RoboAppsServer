@@ -4,8 +4,11 @@ import { logger } from "hono/logger";
 import {
   DEFAULT_PHOTO_RETENTION_DAYS,
   DEFAULT_SESSION_RETENTION_DAYS,
+  ESCALATE_TO_DQ_OFF,
+  MAX_ESCALATE_TO_DQ_THRESHOLD,
   MAX_PHOTO_SIZE_BYTES,
   MAX_PHOTOS_PER_NOTE,
+  MIN_ESCALATE_TO_DQ_THRESHOLD,
   type HealthResponse,
   type PhotoBlobStore,
   type ShareSessionRecord,
@@ -32,6 +35,15 @@ export function resolveSessionRetentionDays(raw?: string): number {
     (typeof process !== "undefined" ? process.env?.SESSION_RETENTION_DAYS : undefined);
   const parsed = value ? parseInt(value, 10) : NaN;
   return Number.isFinite(parsed) && parsed >= 1 ? parsed : DEFAULT_SESSION_RETENTION_DAYS;
+}
+
+export function isValidEscalateToDqThreshold(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    (value === ESCALATE_TO_DQ_OFF ||
+      (value >= MIN_ESCALATE_TO_DQ_THRESHOLD && value <= MAX_ESCALATE_TO_DQ_THRESHOLD))
+  );
 }
 
 export function isSessionExpired(
@@ -639,10 +651,24 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
       adminDeviceId: string;
       adminRefereeName: string;
       force?: boolean;
+      escalateToDqThreshold?: unknown;
     }>();
 
     if (!body.sku || !body.adminDeviceId || !body.adminRefereeName) {
       return c.json({ error: "Missing required fields: sku, adminDeviceId, adminRefereeName" }, 400);
+    }
+
+    let parsedThreshold: number | undefined;
+    if (body.escalateToDqThreshold !== undefined && body.escalateToDqThreshold !== null) {
+      if (!isValidEscalateToDqThreshold(body.escalateToDqThreshold)) {
+        return c.json(
+          {
+            error: `Invalid escalateToDqThreshold: must be ${ESCALATE_TO_DQ_OFF} (off) or an integer between ${MIN_ESCALATE_TO_DQ_THRESHOLD} and ${MAX_ESCALATE_TO_DQ_THRESHOLD}`,
+          },
+          400
+        );
+      }
+      parsedThreshold = body.escalateToDqThreshold;
     }
 
     const storage = c.get("storage");
@@ -687,6 +713,7 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
       adminRefereeName: body.adminRefereeName,
       createdAt: now,
       updatedAt: now,
+      ...(parsedThreshold !== undefined ? { escalateToDqThreshold: parsedThreshold } : {}),
       participants: [
         {
           deviceId: body.adminDeviceId,
@@ -907,6 +934,71 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
       success: true,
       session: updatedSessions[0] || null,
       updatedSessions,
+    });
+  });
+
+  // Admin updates shared event settings (e.g. Escalate to DQ threshold)
+  app.post("/api/share/update-settings", async (c) => {
+    const body = await c.req.json<{
+      shareId?: unknown;
+      adminDeviceId?: unknown;
+      escalateToDqThreshold?: unknown;
+    }>();
+
+    const shareId = typeof body.shareId === "string" ? body.shareId.trim().toUpperCase() : "";
+    const adminDeviceId =
+      typeof body.adminDeviceId === "string" ? body.adminDeviceId.trim() : "";
+
+    if (!shareId || !adminDeviceId) {
+      return c.json({ error: "Missing required fields: shareId, adminDeviceId" }, 400);
+    }
+
+    if (!isValidEscalateToDqThreshold(body.escalateToDqThreshold)) {
+      return c.json(
+        {
+          error: `Invalid escalateToDqThreshold: must be ${ESCALATE_TO_DQ_OFF} (off) or an integer between ${MIN_ESCALATE_TO_DQ_THRESHOLD} and ${MAX_ESCALATE_TO_DQ_THRESHOLD}`,
+        },
+        400
+      );
+    }
+
+    const storage = c.get("storage");
+    const photoStore = c.get("photoStore");
+    const sessionRetentionDays = resolveSessionRetentionDays(c.env?.SESSION_RETENTION_DAYS);
+    const session = await storage.getShareSession(shareId);
+
+    if (!session) {
+      return c.json({ error: "Share session not found", ended: true }, 404);
+    }
+
+    if (await expireSessionIfNeeded(storage, photoStore, session, sessionRetentionDays)) {
+      return c.json(
+        { error: "Share session has expired due to inactivity", expired: true, ended: true },
+        410
+      );
+    }
+
+    if (session.adminDeviceId !== adminDeviceId) {
+      return c.json({ error: "Only the session admin can update event settings" }, 403);
+    }
+
+    if (!storage.updateShareSettings) {
+      return c.json(
+        { error: "Updating share settings is not supported by this storage adapter" },
+        501
+      );
+    }
+
+    const updated = await storage.updateShareSettings(shareId, {
+      escalateToDqThreshold: body.escalateToDqThreshold,
+    });
+    if (!updated) {
+      return c.json({ error: "Share session not found", ended: true }, 404);
+    }
+
+    return c.json({
+      success: true,
+      session: withSessionExpiry(updated, sessionRetentionDays),
     });
   });
 

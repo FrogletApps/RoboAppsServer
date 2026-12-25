@@ -50,6 +50,9 @@ export const MAX_REPORTS_PER_NOTE = 100;
 export const MAX_EDIT_HISTORY_PER_NOTE = 200;
 export const DEFAULT_PHOTO_RETENTION_DAYS = 60;
 export const DEFAULT_SESSION_RETENTION_DAYS = 30;
+export const ESCALATE_TO_DQ_OFF = 0;
+export const MIN_ESCALATE_TO_DQ_THRESHOLD = 2;
+export const MAX_ESCALATE_TO_DQ_THRESHOLD = 10;
 
 export interface NoteValueChange<T> {
   from: T;
@@ -147,7 +150,12 @@ export interface ShareSessionRecord {
   createdAt: number;
   updatedAt: number;
   expiresAt?: number;
+  escalateToDqThreshold?: number;
   participants: ShareParticipant[];
+}
+
+export interface ShareSessionSettingsUpdate {
+  escalateToDqThreshold?: number;
 }
 
 export interface PurgeExpiredSessionsResult {
@@ -181,6 +189,10 @@ export interface StorageAdapter {
     shareId: string,
     deviceId: string
   ): Promise<{ session: ShareSessionRecord | null; deleted: boolean; deletedPhotoKeys?: string[] }>;
+  updateShareSettings?(
+    shareId: string,
+    settings: ShareSessionSettingsUpdate
+  ): Promise<ShareSessionRecord | null>;
   deleteShareSession(shareId: string): Promise<void>;
   touchShareSession?(shareId: string, updatedAt?: number): Promise<void>;
   purgeExpiredSessions?(cutoffTimestampMs: number): Promise<PurgeExpiredSessionsResult>;

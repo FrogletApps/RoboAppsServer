@@ -908,4 +908,68 @@ describe("LocalSqliteAdapter", () => {
     db.exec = originalExec;
     assert.ok(await adapter.getShareSession("EXP_RB"));
   });
+
+  it("should migrate share_sessions missing escalateToDqThreshold and persist/update threshold including 0", async () => {
+    const adapter = new LocalSqliteAdapter(":memory:");
+    const db = (adapter as any).db;
+    // Simulate legacy share_sessions table without escalateToDqThreshold column
+    db.exec(`
+      CREATE TABLE share_sessions (
+        id TEXT PRIMARY KEY,
+        sku TEXT NOT NULL,
+        adminDeviceId TEXT NOT NULL,
+        adminRefereeName TEXT NOT NULL,
+        createdAt INTEGER NOT NULL,
+        updatedAt INTEGER NOT NULL,
+        participantsJson TEXT NOT NULL
+      );
+      INSERT INTO share_sessions (id, sku, adminDeviceId, adminRefereeName, createdAt, updatedAt, participantsJson)
+      VALUES ('LEGACY1', 'RE-VRC-26-LEG', 'dev-1', 'Ref 1', 1000, 1000, '[{"deviceId":"dev-1","refereeName":"Ref 1","role":"admin","joinedAt":1000}]');
+    `);
+
+    await adapter.init();
+
+    const legacy = await adapter.getShareSession("LEGACY1");
+    assert.ok(legacy);
+    assert.strictEqual(legacy.escalateToDqThreshold, undefined);
+    assert.strictEqual("escalateToDqThreshold" in legacy, false);
+
+    // Create with explicit threshold 0 (Off)
+    await adapter.createShareSession({
+      id: "DQ_ZERO",
+      sku: "RE-VRC-26-DQ",
+      adminDeviceId: "dev-1",
+      adminRefereeName: "Ref 1",
+      createdAt: 2000,
+      updatedAt: 2000,
+      escalateToDqThreshold: 0,
+      participants: [{ deviceId: "dev-1", refereeName: "Ref 1", role: "admin", joinedAt: 2000 }],
+    });
+    const zeroSession = await adapter.getShareSession("DQ_ZERO");
+    assert.strictEqual(zeroSession?.escalateToDqThreshold, 0);
+
+    // Create without threshold
+    await adapter.createShareSession({
+      id: "DQ_NONE",
+      sku: "RE-VRC-26-DQ",
+      adminDeviceId: "dev-2",
+      adminRefereeName: "Ref 2",
+      createdAt: 2000,
+      updatedAt: 2000,
+      participants: [{ deviceId: "dev-2", refereeName: "Ref 2", role: "admin", joinedAt: 2000 }],
+    });
+    const noneSession = await adapter.getShareSession("DQ_NONE");
+    assert.strictEqual(noneSession?.escalateToDqThreshold, undefined);
+
+    // Update settings to 5 then 0
+    const updated5 = await adapter.updateShareSettings("LEGACY1", { escalateToDqThreshold: 5 });
+    assert.strictEqual(updated5?.escalateToDqThreshold, 5);
+    assert.strictEqual((await adapter.getShareSession("LEGACY1"))?.escalateToDqThreshold, 5);
+
+    const updated0 = await adapter.updateShareSettings("LEGACY1", { escalateToDqThreshold: 0 });
+    assert.strictEqual(updated0?.escalateToDqThreshold, 0);
+    assert.strictEqual((await adapter.getShareSession("LEGACY1"))?.escalateToDqThreshold, 0);
+
+    assert.strictEqual(await adapter.updateShareSettings("MISSING", { escalateToDqThreshold: 4 }), null);
+  });
 });

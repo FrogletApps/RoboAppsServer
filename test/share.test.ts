@@ -6,6 +6,7 @@ import {
   DEFAULT_SESSION_RETENTION_DAYS,
   type StorageAdapter,
   type ShareSessionRecord,
+  type ShareSessionSettingsUpdate,
   type ShareParticipant,
   type IncidentNoteRecord,
   type EventRecord,
@@ -141,6 +142,18 @@ class MockShareStorageAdapter implements StorageAdapter {
       return { session: null, deleted: true };
     }
     return { session: s, deleted: false };
+  }
+  async updateShareSettings(
+    shareId: string,
+    settings: ShareSessionSettingsUpdate
+  ): Promise<ShareSessionRecord | null> {
+    const s = await this.getShareSession(shareId);
+    if (!s) return null;
+    if (settings.escalateToDqThreshold !== undefined) {
+      s.escalateToDqThreshold = settings.escalateToDqThreshold;
+    }
+    s.updatedAt = Date.now();
+    return s;
   }
   async deleteShareSession(shareId: string): Promise<void> {
     this.shareSessions = this.shareSessions.filter((s) => s.id !== shareId);
@@ -1097,5 +1110,179 @@ describe("Secure Share Server Endpoints", () => {
     assert.ok(await storage.getShareSession(session.id));
     assert.strictEqual(await storage.getShareSession(expiredId5), null);
     assert.strictEqual(await storage.get(`photos/${expiredId5}/p5.jpg`), null);
+  });
+
+  it("supports escalateToDqThreshold on create, join, status, and admin-only update-settings", async () => {
+    const storage = new MockShareStorageAdapter();
+    const app = createSyncApp(storage);
+
+    // Invalid threshold values rejected on create
+    for (const invalid of [1, -1, 11, 3.5, "3"]) {
+      const badRes = await app.request("/api/share/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sku: "RE-VRC-26-BAD",
+          adminDeviceId: "dev-admin",
+          adminRefereeName: "Alice",
+          escalateToDqThreshold: invalid,
+        }),
+      });
+      assert.strictEqual(badRes.status, 400);
+    }
+
+    // Create with initial threshold 0 (Off) — verify 0 is preserved
+    const createOffRes = await app.request("/api/share/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sku: "RE-VRC-26-OFF",
+        adminDeviceId: "dev-admin-off",
+        adminRefereeName: "Alice Off",
+        escalateToDqThreshold: 0,
+      }),
+    });
+    assert.strictEqual(createOffRes.status, 200);
+    const createOffJson = await createOffRes.json();
+    assert.strictEqual(createOffJson.session.escalateToDqThreshold, 0);
+
+    // Create with threshold 4
+    const createRes = await app.request("/api/share/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sku: "RE-VRC-26-DQ1",
+        adminDeviceId: "dev-admin-1",
+        adminRefereeName: "Alice Head Ref",
+        escalateToDqThreshold: 4,
+      }),
+    });
+    assert.strictEqual(createRes.status, 200);
+    const { session } = await createRes.json();
+    assert.strictEqual(session.escalateToDqThreshold, 4);
+
+    // Member joins and receives threshold
+    const joinRes = await app.request("/api/share/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        deviceId: "dev-member-2",
+        refereeName: "Bob Ref",
+      }),
+    });
+    assert.strictEqual(joinRes.status, 200);
+    const joinJson = await joinRes.json();
+    assert.strictEqual(joinJson.session.escalateToDqThreshold, 4);
+
+    // Validation errors on update-settings
+    const missingFieldsRes = await app.request("/api/share/update-settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ shareId: session.id, escalateToDqThreshold: 5 }),
+    });
+    assert.strictEqual(missingFieldsRes.status, 400);
+
+    const invalidUpdateRes = await app.request("/api/share/update-settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        adminDeviceId: "dev-admin-1",
+        escalateToDqThreshold: 1,
+      }),
+    });
+    assert.strictEqual(invalidUpdateRes.status, 400);
+
+    // Unknown shareId -> 404
+    const notFoundRes = await app.request("/api/share/update-settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: "NOPE99",
+        adminDeviceId: "dev-admin-1",
+        escalateToDqThreshold: 5,
+      }),
+    });
+    assert.strictEqual(notFoundRes.status, 404);
+
+    // Non-admin member rejected -> 403 and value unchanged
+    const memberRes = await app.request("/api/share/update-settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        adminDeviceId: "dev-member-2",
+        escalateToDqThreshold: 2,
+      }),
+    });
+    assert.strictEqual(memberRes.status, 403);
+    assert.strictEqual((await storage.getShareSession(session.id))?.escalateToDqThreshold, 4);
+
+    // Outsider rejected -> 403
+    const outsiderRes = await app.request("/api/share/update-settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        adminDeviceId: "dev-outsider",
+        escalateToDqThreshold: 2,
+      }),
+    });
+    assert.strictEqual(outsiderRes.status, 403);
+
+    // Authorized admin updates to 5
+    const prevUpdatedAt = session.updatedAt;
+    const adminUpdateRes = await app.request("/api/share/update-settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id.toLowerCase(),
+        adminDeviceId: "dev-admin-1",
+        escalateToDqThreshold: 5,
+      }),
+    });
+    assert.strictEqual(adminUpdateRes.status, 200);
+    const adminUpdateJson = await adminUpdateRes.json();
+    assert.strictEqual(adminUpdateJson.success, true);
+    assert.strictEqual(adminUpdateJson.session.escalateToDqThreshold, 5);
+    assert.ok(adminUpdateJson.session.updatedAt >= prevUpdatedAt);
+
+    // Status reflects updated value
+    const statusRes = await app.request(`/api/share/status?shareId=${session.id}&deviceId=dev-member-2`);
+    assert.strictEqual(statusRes.status, 200);
+    const statusJson = await statusRes.json();
+    assert.strictEqual(statusJson.session.escalateToDqThreshold, 5);
+
+    // Authorized admin turns it Off (0)
+    const offUpdateRes = await app.request("/api/share/update-settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        adminDeviceId: "dev-admin-1",
+        escalateToDqThreshold: 0,
+      }),
+    });
+    assert.strictEqual(offUpdateRes.status, 200);
+    assert.strictEqual((await offUpdateRes.json()).session.escalateToDqThreshold, 0);
+
+    // Expired session -> 410
+    const stored = await storage.getShareSession(session.id);
+    assert.ok(stored);
+    stored.updatedAt = Date.now() - 31 * 24 * 60 * 60 * 1000;
+    const expiredRes = await app.request("/api/share/update-settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        adminDeviceId: "dev-admin-1",
+        escalateToDqThreshold: 3,
+      }),
+    });
+    assert.strictEqual(expiredRes.status, 410);
+    const expiredJson = await expiredRes.json();
+    assert.strictEqual(expiredJson.expired, true);
+    assert.strictEqual(expiredJson.ended, true);
   });
 });
