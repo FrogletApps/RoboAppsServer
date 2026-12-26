@@ -10,6 +10,8 @@ import {
   type ShareSessionRecord,
   type ShareSessionSettingsUpdate,
   type ShareParticipant,
+  ShareIdCollisionError,
+  isShareIdUniqueConstraintError,
 } from "../core/types.js";
 import {
   mergeNoteEditHistories,
@@ -449,26 +451,39 @@ export class CloudflareD1Adapter implements StorageAdapter {
   }
 
   async createShareSession(session: ShareSessionRecord): Promise<ShareSessionRecord> {
-    await this.db.prepare(`
-      INSERT INTO share_sessions (id, sku, adminDeviceId, adminRefereeName, createdAt, updatedAt, participantsJson, escalateToDqThreshold)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        sku=excluded.sku,
-        adminDeviceId=excluded.adminDeviceId,
-        adminRefereeName=excluded.adminRefereeName,
-        updatedAt=excluded.updatedAt,
-        participantsJson=excluded.participantsJson,
-        escalateToDqThreshold=excluded.escalateToDqThreshold
-    `).bind(
-      session.id,
-      session.sku,
-      session.adminDeviceId,
-      session.adminRefereeName,
-      session.createdAt,
-      session.updatedAt,
-      JSON.stringify(session.participants),
-      session.escalateToDqThreshold ?? null
-    ).run();
+    try {
+      const result = (await this.db
+        .prepare(`
+          INSERT INTO share_sessions (id, sku, adminDeviceId, adminRefereeName, createdAt, updatedAt, participantsJson, escalateToDqThreshold)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .bind(
+          session.id,
+          session.sku,
+          session.adminDeviceId,
+          session.adminRefereeName,
+          session.createdAt,
+          session.updatedAt,
+          JSON.stringify(session.participants),
+          session.escalateToDqThreshold ?? null
+        )
+        .run()) as { success?: boolean; error?: unknown };
+
+      if (result && result.success === false) {
+        const err = new Error(
+          typeof result.error === "string" ? result.error : "Failed to create share session"
+        );
+        if (isShareIdUniqueConstraintError(err)) {
+          throw new ShareIdCollisionError(session.id, { cause: err });
+        }
+        throw err;
+      }
+    } catch (err) {
+      if (isShareIdUniqueConstraintError(err)) {
+        throw new ShareIdCollisionError(session.id, { cause: err });
+      }
+      throw err;
+    }
 
     return session;
   }

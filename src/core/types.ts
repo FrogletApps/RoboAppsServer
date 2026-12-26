@@ -50,9 +50,66 @@ export const MAX_REPORTS_PER_NOTE = 100;
 export const MAX_EDIT_HISTORY_PER_NOTE = 200;
 export const DEFAULT_PHOTO_RETENTION_DAYS = 60;
 export const DEFAULT_SESSION_RETENTION_DAYS = 30;
+export const MAX_SHARE_CODE_ATTEMPTS = 5;
 export const ESCALATE_TO_DQ_OFF = 0;
 export const MIN_ESCALATE_TO_DQ_THRESHOLD = 2;
 export const MAX_ESCALATE_TO_DQ_THRESHOLD = 10;
+
+export class ShareIdCollisionError extends Error {
+  public readonly code = "SHARE_ID_COLLISION" as const;
+  public readonly shareId: string;
+
+  constructor(shareId: string, options?: ErrorOptions) {
+    super(`Share session ID already exists: ${shareId}`, options);
+    this.name = "ShareIdCollisionError";
+    this.shareId = shareId;
+  }
+}
+
+export function isShareIdCollisionError(error: unknown): error is ShareIdCollisionError {
+  if (error instanceof ShareIdCollisionError) {
+    return true;
+  }
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    ((error as { code?: unknown }).code === "SHARE_ID_COLLISION" ||
+      (error as { name?: unknown }).name === "ShareIdCollisionError")
+  );
+}
+
+const SHARE_ID_UNIQUE_MESSAGE_PATTERNS = [
+  "unique constraint failed",
+  "primary key constraint failed",
+  "sqlite_constraint_primarykey",
+  "sqlite_constraint_unique",
+];
+
+function isSingleUniqueConstraintError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) {
+    return false;
+  }
+  const errcode = (error as { errcode?: unknown }).errcode;
+  if (errcode === 1555 || errcode === 2067) {
+    return true;
+  }
+  const message = (error as { message?: unknown }).message;
+  if (typeof message === "string") {
+    const lower = message.toLowerCase();
+    return SHARE_ID_UNIQUE_MESSAGE_PATTERNS.some((pattern) => lower.includes(pattern));
+  }
+  return false;
+}
+
+export function isShareIdUniqueConstraintError(error: unknown): boolean {
+  if (isSingleUniqueConstraintError(error)) {
+    return true;
+  }
+  if (typeof error === "object" && error !== null && "cause" in error) {
+    return isSingleUniqueConstraintError((error as { cause?: unknown }).cause);
+  }
+  return false;
+}
 
 export interface NoteValueChange<T> {
   from: T;
