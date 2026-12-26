@@ -13,6 +13,7 @@ Universal sync and API server for **RoboRef** and the **RoboApps** ecosystem, bu
   - `GET /api/vexevents/*` — Cached proxy for VEX Events API v2
   - `GET /api/sync/pull`, `POST /api/sync/push` — Delta incident note synchronization
   - `GET /api/share/*`, `POST /api/share/*` — Tournament share session management
+  - `GET /api/share/events` — Real-time change notifications for active share sessions (SSE on Node.js / LAN venue server, WebSocket via Durable Objects on Cloudflare Workers, with full polling fallback via `/api/sync/pull`)
 
 ## Getting Started
 
