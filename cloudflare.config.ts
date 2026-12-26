@@ -81,6 +81,7 @@ export default defineConfig((ctx) => {
           env: {
             ENVIRONMENT: bindings.text("test"),
             SERVER_NAME: bindings.text("RoboApps Server (Test)"),
+            ALLOWED_ORIGINS: bindings.text("https://*.james-pearson.workers.dev"),
             PHOTO_RETENTION_DAYS: bindings.text("60"),
             SESSION_RETENTION_DAYS: bindings.text("30"),
             DB: bindings.d1({
