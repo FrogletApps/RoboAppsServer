@@ -10,6 +10,8 @@ import {
   type ShareSessionSettingsUpdate,
   type ShareParticipant,
   type ShareParticipantRole,
+  ShareIdCollisionError,
+  isShareIdUniqueConstraintError,
 } from "../core/types.js";
 import {
   applyAdminTransfer,
@@ -356,24 +358,24 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
     const stmt = this.db.prepare(`
       INSERT INTO share_sessions (id, sku, adminDeviceId, adminRefereeName, createdAt, updatedAt, participantsJson, escalateToDqThreshold)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        sku=excluded.sku,
-        adminDeviceId=excluded.adminDeviceId,
-        adminRefereeName=excluded.adminRefereeName,
-        updatedAt=excluded.updatedAt,
-        participantsJson=excluded.participantsJson,
-        escalateToDqThreshold=excluded.escalateToDqThreshold
     `);
-    stmt.run(
-      session.id,
-      session.sku,
-      session.adminDeviceId,
-      session.adminRefereeName,
-      session.createdAt,
-      session.updatedAt,
-      JSON.stringify(session.participants),
-      session.escalateToDqThreshold ?? null
-    );
+    try {
+      stmt.run(
+        session.id,
+        session.sku,
+        session.adminDeviceId,
+        session.adminRefereeName,
+        session.createdAt,
+        session.updatedAt,
+        JSON.stringify(session.participants),
+        session.escalateToDqThreshold ?? null
+      );
+    } catch (err) {
+      if (isShareIdUniqueConstraintError(err)) {
+        throw new ShareIdCollisionError(session.id, { cause: err });
+      }
+      throw err;
+    }
     return session;
   }
 

@@ -8,7 +8,9 @@ import {
   MAX_ESCALATE_TO_DQ_THRESHOLD,
   MAX_PHOTO_SIZE_BYTES,
   MAX_PHOTOS_PER_NOTE,
+  MAX_SHARE_CODE_ATTEMPTS,
   MIN_ESCALATE_TO_DQ_THRESHOLD,
+  isShareIdCollisionError,
   type HealthResponse,
   type PhotoBlobStore,
   type ShareSessionRecord,
@@ -170,29 +172,199 @@ export interface AppEnv {
   };
 }
 
-export function isAllowedOrigin(origin: string, envOrigins?: string): boolean {
-  if (!origin) return false;
+const STRICT_ORIGIN_REGEX = /^(https?):\/\/([^/\s?#@]+)$/i;
+const DNS_LABEL_REGEX = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const ORIGIN_PATTERN_REGEX = /^(https?):\/\/([^/\s?#@:]+)(?::(\d+|\*))?$/i;
 
-  // Explicit custom origins via environment variable (comma-separated or wildcard)
+interface ParsedOrigin {
+  protocol: "http:" | "https:";
+  hostname: string;
+  port: string;
+}
+
+function parseStrictOrigin(origin: string): ParsedOrigin | null {
+  if (!origin || !STRICT_ORIGIN_REGEX.test(origin)) {
+    return null;
+  }
+
+  let url: URL;
+  try {
+    url = new URL(origin);
+  } catch {
+    return null;
+  }
+
+  if (
+    (url.protocol !== "http:" && url.protocol !== "https:") ||
+    url.username ||
+    url.password ||
+    url.pathname !== "/" ||
+    url.search ||
+    url.hash
+  ) {
+    return null;
+  }
+
+  return {
+    protocol: url.protocol,
+    hostname: url.hostname.toLowerCase(),
+    port: url.port,
+  };
+}
+
+function isValidDnsHostname(hostname: string): boolean {
+  return (
+    hostname.length > 0 &&
+    hostname.length <= 253 &&
+    hostname.split(".").every((label) => DNS_LABEL_REGEX.test(label))
+  );
+}
+
+function escapeRegexLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function matchDnsLabel(hostLabel: string, patternLabel: string): boolean {
+  if (!patternLabel.includes("*")) {
+    return hostLabel === patternLabel;
+  }
+  if (patternLabel === "*") {
+    return true;
+  }
+
+  const parts = patternLabel.split("*");
+  if (parts.length > 3) {
+    return false;
+  }
+
+  const regex = new RegExp(`^${parts.map(escapeRegexLiteral).join("[a-z0-9-]+")}$`);
+  return regex.test(hostLabel);
+}
+
+function matchHostnamePattern(hostname: string, patternHost: string): boolean {
+  if (!patternHost.includes("*")) {
+    return hostname === patternHost;
+  }
+
+  if (
+    !/^[a-z0-9.*-]+$/.test(patternHost) ||
+    patternHost.startsWith(".") ||
+    patternHost.endsWith(".") ||
+    patternHost.includes("..") ||
+    patternHost.includes("**")
+  ) {
+    return false;
+  }
+
+  const patternLabels = patternHost.split(".");
+  if (patternLabels.length < 2 || patternLabels[patternLabels.length - 1].includes("*")) {
+    return false;
+  }
+
+  if (!isValidDnsHostname(hostname)) {
+    return false;
+  }
+
+  const hostLabels = hostname.split(".");
+  if (patternLabels[0] === "*") {
+    const restPattern = patternLabels.slice(1);
+    if (hostLabels.length <= restPattern.length) {
+      return false;
+    }
+    const suffixHostLabels = hostLabels.slice(hostLabels.length - restPattern.length);
+    return restPattern.every((pLabel, i) => matchDnsLabel(suffixHostLabels[i], pLabel));
+  }
+
+  if (hostLabels.length !== patternLabels.length) {
+    return false;
+  }
+
+  return patternLabels.every((pLabel, i) => matchDnsLabel(hostLabels[i], pLabel));
+}
+
+function matchesAllowedOriginPattern(parsed: ParsedOrigin, rawPattern: string): boolean {
+  const pattern = rawPattern.trim().toLowerCase();
+  if (!pattern) {
+    return false;
+  }
+  if (pattern === "*") {
+    return true;
+  }
+
+  const match = ORIGIN_PATTERN_REGEX.exec(pattern);
+  if (!match) {
+    return false;
+  }
+
+  const patternProtocol = `${match[1]}:`;
+  if (patternProtocol !== parsed.protocol) {
+    return false;
+  }
+
+  const patternPortRaw = match[3];
+  if (patternPortRaw !== "*") {
+    const portNum = patternPortRaw !== undefined ? Number(patternPortRaw) : undefined;
+    if (portNum !== undefined && (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535)) {
+      return false;
+    }
+    const normalizedPatternPort =
+      portNum === undefined ||
+      (patternProtocol === "https:" && portNum === 443) ||
+      (patternProtocol === "http:" && portNum === 80)
+        ? ""
+        : String(portNum);
+    if (parsed.port !== normalizedPatternPort) {
+      return false;
+    }
+  }
+
+  return matchHostnamePattern(parsed.hostname, match[2]);
+}
+
+function isPrivateIpv4(hostname: string): boolean {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
+  if (!match) {
+    return false;
+  }
+
+  const octets = match.slice(1).map((part) => Number(part));
+  if (octets.some((octet) => octet < 0 || octet > 255)) {
+    return false;
+  }
+
+  const [a, b] = octets;
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
+export function isAllowedOrigin(origin: string, envOrigins?: string): boolean {
+  const parsed = parseStrictOrigin(origin);
+  if (!parsed) return false;
+
+  // Explicit custom origins via environment variable (comma-separated, exact, or wildcard)
   if (envOrigins) {
-    const allowedList = envOrigins.split(",").map((s) => s.trim().toLowerCase());
-    if (allowedList.includes("*") || allowedList.includes(origin.toLowerCase())) {
+    const allowedList = envOrigins.split(",");
+    if (allowedList.some((entry) => matchesAllowedOriginPattern(parsed, entry))) {
       return true;
     }
   }
 
   // Official RoboRef & Volunteer Hub domains
-  if (
-    /^https:\/\/(.*\.)?roboref\.app(:\d+)?$/i.test(origin) ||
-    /^https:\/\/(.*\.)?roboref\.fyi(:\d+)?$/i.test(origin) ||
-    /^https:\/\/(.*\.)?robovolunteers\.link(:\d+)?$/i.test(origin) ||
-    /^https:\/\/roboref-volunteer-hub\.james-pearson\.workers\.dev(:\d+)?$/i.test(origin)
-  ) {
-    return true;
+  if (parsed.protocol === "https:" && isValidDnsHostname(parsed.hostname)) {
+    if (
+      parsed.hostname === "roboref.app" ||
+      parsed.hostname.endsWith(".roboref.app") ||
+      parsed.hostname === "roboref.fyi" ||
+      parsed.hostname.endsWith(".roboref.fyi") ||
+      parsed.hostname === "robovolunteers.link" ||
+      parsed.hostname.endsWith(".robovolunteers.link") ||
+      parsed.hostname === "roboref-volunteer-hub.james-pearson.workers.dev"
+    ) {
+      return true;
+    }
   }
 
   // Localhost & Loopback addresses
-  if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) {
+  if (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1") {
     return true;
   }
 
@@ -200,16 +372,12 @@ export function isAllowedOrigin(origin: string, envOrigins?: string): boolean {
   // 10.0.0.0 – 10.255.255.255
   // 172.16.0.0 – 172.31.255.255
   // 192.168.0.0 – 192.168.255.255
-  if (
-    /^https?:\/\/(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})(:\d+)?$/i.test(
-      origin
-    )
-  ) {
+  if (isPrivateIpv4(parsed.hostname)) {
     return true;
   }
 
   // mDNS local hostnames (e.g., http://roboref.local:3000)
-  if (/^https?:\/\/([a-zA-Z0-9-]+\.)*local(:\d+)?$/i.test(origin)) {
+  if (isValidDnsHostname(parsed.hostname) && parsed.hostname.endsWith(".local")) {
     return true;
   }
 
@@ -219,6 +387,8 @@ export function isAllowedOrigin(origin: string, envOrigins?: string): boolean {
 export interface SyncAppOptions {
   vexEventsCache?: VexEventsCacheOptions;
   shareEvents?: ShareEventNotifier;
+  generateShareCode?: () => string;
+  maxShareCodeAttempts?: number;
 }
 
 export function createSyncApp(
@@ -725,6 +895,14 @@ export function createSyncApp(
     });
   });
 
+  const nextShareCode = options?.generateShareCode ?? generateShareCode;
+  const maxShareCodeAttempts =
+    options?.maxShareCodeAttempts &&
+    Number.isInteger(options.maxShareCodeAttempts) &&
+    options.maxShareCodeAttempts >= 1
+      ? options.maxShareCodeAttempts
+      : MAX_SHARE_CODE_ATTEMPTS;
+
   function generateShareCode(): string {
     const chars = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
     const bytes = new Uint8Array(6);
@@ -822,24 +1000,45 @@ export function createSyncApp(
     }
 
     const now = Date.now();
-    const shareId = generateShareCode();
-    const session = await storage.createShareSession({
-      id: shareId,
-      sku: body.sku,
-      adminDeviceId: body.adminDeviceId,
-      adminRefereeName: body.adminRefereeName,
-      createdAt: now,
-      updatedAt: now,
-      ...(parsedThreshold !== undefined ? { escalateToDqThreshold: parsedThreshold } : {}),
-      participants: [
+    let session: ShareSessionRecord | null = null;
+    for (let attempt = 0; attempt < maxShareCodeAttempts; attempt++) {
+      const shareId = nextShareCode();
+      try {
+        session = await storage.createShareSession({
+          id: shareId,
+          sku: body.sku,
+          adminDeviceId: body.adminDeviceId,
+          adminRefereeName: body.adminRefereeName,
+          createdAt: now,
+          updatedAt: now,
+          ...(parsedThreshold !== undefined ? { escalateToDqThreshold: parsedThreshold } : {}),
+          participants: [
+            {
+              deviceId: body.adminDeviceId,
+              refereeName: body.adminRefereeName,
+              role: "admin",
+              joinedAt: now,
+            },
+          ],
+        });
+        break;
+      } catch (err) {
+        if (isShareIdCollisionError(err)) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    if (!session) {
+      return c.json(
         {
-          deviceId: body.adminDeviceId,
-          refereeName: body.adminRefereeName,
-          role: "admin",
-          joinedAt: now,
+          error: "SHARE_CODE_COLLISION",
+          message: "Unable to generate a unique share code. Please try again.",
         },
-      ],
-    });
+        503
+      );
+    }
 
     return c.json({
       success: true,

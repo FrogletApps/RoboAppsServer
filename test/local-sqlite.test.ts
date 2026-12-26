@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert";
 import { LocalSqliteAdapter } from "../src/adapters/local-sqlite.js";
 import type { IncidentNoteRecord } from "../src/core/types.js";
+import { ShareIdCollisionError, isShareIdCollisionError } from "../src/core/types.js";
 
 describe("LocalSqliteAdapter", () => {
   it("should successfully apply note changes in a transaction", async () => {
@@ -1259,5 +1260,74 @@ describe("LocalSqliteAdapter", () => {
     assert.strictEqual(await adapter.get("photos/SQLXFER1/p1.jpg"), null);
     assert.ok(await adapter.getShareSession("SQLKEEP2"));
     assert.strictEqual((await adapter.getNotesSince(sku, 0, "SQLKEEP2")).length, 1);
+  });
+
+  it("should throw ShareIdCollisionError on duplicate id without overwriting existing session", async () => {
+    const adapter = new LocalSqliteAdapter(":memory:");
+    await adapter.init();
+
+    const originalSession = {
+      id: "DUPID1",
+      sku: "RE-VRC-26-1111",
+      adminDeviceId: "dev-alice",
+      adminRefereeName: "Alice",
+      createdAt: 1000,
+      updatedAt: 1500,
+      escalateToDqThreshold: 3,
+      participants: [
+        { deviceId: "dev-alice", refereeName: "Alice", role: "admin" as const, joinedAt: 1000 },
+        { deviceId: "dev-bob", refereeName: "Bob", role: "member" as const, joinedAt: 1200 },
+      ],
+    };
+    await adapter.createShareSession(originalSession);
+
+    await assert.rejects(
+      () =>
+        adapter.createShareSession({
+          id: "DUPID1",
+          sku: "RE-VRC-26-2222",
+          adminDeviceId: "dev-charlie",
+          adminRefereeName: "Charlie",
+          createdAt: 2000,
+          updatedAt: 2500,
+          escalateToDqThreshold: 7,
+          participants: [
+            { deviceId: "dev-charlie", refereeName: "Charlie", role: "admin", joinedAt: 2000 },
+          ],
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof ShareIdCollisionError);
+        assert.strictEqual(isShareIdCollisionError(err), true);
+        assert.strictEqual(err.shareId, "DUPID1");
+        return true;
+      }
+    );
+
+    const preserved = await adapter.getShareSession("DUPID1");
+    assert.deepStrictEqual(preserved, originalSession);
+  });
+
+  it("should not wrap non-collision constraint errors as ShareIdCollisionError", async () => {
+    const adapter = new LocalSqliteAdapter(":memory:");
+    await adapter.init();
+
+    await assert.rejects(
+      () =>
+        adapter.createShareSession({
+          id: "BADROW",
+          sku: null as any,
+          adminDeviceId: "dev-alice",
+          adminRefereeName: "Alice",
+          createdAt: 1000,
+          updatedAt: 1000,
+          participants: [{ deviceId: "dev-alice", refereeName: "Alice", role: "admin", joinedAt: 1000 }],
+        }),
+      (err: unknown) => {
+        assert.strictEqual(isShareIdCollisionError(err), false);
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /NOT NULL constraint failed/i);
+        return true;
+      }
+    );
   });
 });

@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert";
 import { CloudflareD1Adapter } from "../src/adapters/cloudflare-d1.js";
 import type { IncidentNoteRecord } from "../src/core/types.js";
+import { ShareIdCollisionError, isShareIdCollisionError } from "../src/core/types.js";
 
 function createMockD1Database() {
   const batchCalls: any[][] = [];
@@ -886,5 +887,197 @@ describe("CloudflareD1Adapter - multi-admin roles, rollover, leave, and rejoin",
     ]);
     assert.deepStrictEqual(batchCalls[0][2]._params, ["D1XFER1"]);
     assert.strictEqual(await adapter.getShareSession("D1XFER1"), null);
+  });
+});
+
+describe("CloudflareD1Adapter - createShareSession collision handling", () => {
+  it("should use plain INSERT without ON CONFLICT and preserve existing row on unique constraint rejection", async () => {
+    const executedQueries: string[] = [];
+    const storedRows = new Map<string, any>();
+
+    const mockDb = {
+      prepare(query: string) {
+        const boundParams: any[] = [];
+        return {
+          bind(...params: any[]) {
+            boundParams.push(...params);
+            return this;
+          },
+          async first<T = any>(): Promise<T | null> {
+            if (query.includes("SELECT * FROM share_sessions WHERE id = ?")) {
+              return (storedRows.get(boundParams[0]) ?? null) as T | null;
+            }
+            return null;
+          },
+          async run() {
+            executedQueries.push(query);
+            if (query.includes("INSERT INTO share_sessions")) {
+              const id = boundParams[0];
+              if (storedRows.has(id)) {
+                throw new Error(
+                  "D1_ERROR: UNIQUE constraint failed: share_sessions.id: SQLITE_CONSTRAINT"
+                );
+              }
+              storedRows.set(id, {
+                id,
+                sku: boundParams[1],
+                adminDeviceId: boundParams[2],
+                adminRefereeName: boundParams[3],
+                createdAt: boundParams[4],
+                updatedAt: boundParams[5],
+                participantsJson: boundParams[6],
+                escalateToDqThreshold: boundParams[7],
+              });
+            }
+            return { success: true };
+          },
+        };
+      },
+    };
+
+    const adapter = new CloudflareD1Adapter(mockDb as any);
+    const original = {
+      id: "D1DUP1",
+      sku: "RE-VRC-26-1000",
+      adminDeviceId: "dev-alice",
+      adminRefereeName: "Alice",
+      createdAt: 1000,
+      updatedAt: 1000,
+      escalateToDqThreshold: 4,
+      participants: [{ deviceId: "dev-alice", refereeName: "Alice", role: "admin" as const, joinedAt: 1000 }],
+    };
+
+    await adapter.createShareSession(original);
+    assert.ok(executedQueries[0].includes("INSERT INTO share_sessions"));
+    assert.ok(!/ON\s+CONFLICT/i.test(executedQueries[0]));
+
+    await assert.rejects(
+      () =>
+        adapter.createShareSession({
+          id: "D1DUP1",
+          sku: "RE-VRC-26-2000",
+          adminDeviceId: "dev-bob",
+          adminRefereeName: "Bob",
+          createdAt: 2000,
+          updatedAt: 2000,
+          escalateToDqThreshold: 6,
+          participants: [{ deviceId: "dev-bob", refereeName: "Bob", role: "admin", joinedAt: 2000 }],
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof ShareIdCollisionError);
+        assert.strictEqual(isShareIdCollisionError(err), true);
+        assert.strictEqual(err.shareId, "D1DUP1");
+        return true;
+      }
+    );
+
+    const preserved = await adapter.getShareSession("D1DUP1");
+    assert.deepStrictEqual(preserved, original);
+  });
+
+  it("should throw ShareIdCollisionError when D1 run() resolves with success: false unique constraint error", async () => {
+    const mockDb = {
+      prepare() {
+        return {
+          bind() {
+            return this;
+          },
+          async run() {
+            return {
+              success: false,
+              error: "UNIQUE constraint failed: share_sessions.id",
+            };
+          },
+        };
+      },
+    };
+
+    const adapter = new CloudflareD1Adapter(mockDb as any);
+    await assert.rejects(
+      () =>
+        adapter.createShareSession({
+          id: "D1DUP2",
+          sku: "RE-VRC-26-3000",
+          adminDeviceId: "dev-1",
+          adminRefereeName: "Alice",
+          createdAt: 1000,
+          updatedAt: 1000,
+          participants: [{ deviceId: "dev-1", refereeName: "Alice", role: "admin", joinedAt: 1000 }],
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof ShareIdCollisionError);
+        assert.strictEqual(isShareIdCollisionError(err), true);
+        assert.strictEqual(err.shareId, "D1DUP2");
+        return true;
+      }
+    );
+  });
+
+  it("should rethrow non-collision D1 errors unchanged", async () => {
+    const notNullError = new Error("D1_ERROR: NOT NULL constraint failed: share_sessions.sku");
+    const mockNotNullDb = {
+      prepare() {
+        return {
+          bind() {
+            return this;
+          },
+          async run() {
+            throw notNullError;
+          },
+        };
+      },
+    };
+
+    const adapter1 = new CloudflareD1Adapter(mockNotNullDb as any);
+    await assert.rejects(
+      () =>
+        adapter1.createShareSession({
+          id: "D1ERR1",
+          sku: "RE-VRC-26-4000",
+          adminDeviceId: "dev-1",
+          adminRefereeName: "Alice",
+          createdAt: 1000,
+          updatedAt: 1000,
+          participants: [{ deviceId: "dev-1", refereeName: "Alice", role: "admin", joinedAt: 1000 }],
+        }),
+      (err: unknown) => {
+        assert.strictEqual(isShareIdCollisionError(err), false);
+        assert.strictEqual(err, notNullError);
+        return true;
+      }
+    );
+
+    const connError = new Error("D1 connection reset");
+    const mockConnDb = {
+      prepare() {
+        return {
+          bind() {
+            return this;
+          },
+          async run() {
+            throw connError;
+          },
+        };
+      },
+    };
+
+    const adapter2 = new CloudflareD1Adapter(mockConnDb as any);
+    await assert.rejects(
+      () =>
+        adapter2.createShareSession({
+          id: "D1ERR2",
+          sku: "RE-VRC-26-4000",
+          adminDeviceId: "dev-1",
+          adminRefereeName: "Alice",
+          createdAt: 1000,
+          updatedAt: 1000,
+          participants: [{ deviceId: "dev-1", refereeName: "Alice", role: "admin", joinedAt: 1000 }],
+        }),
+      (err: unknown) => {
+        assert.strictEqual(isShareIdCollisionError(err), false);
+        assert.strictEqual(err, connError);
+        return true;
+      }
+    );
   });
 });
