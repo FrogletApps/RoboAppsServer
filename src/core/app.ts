@@ -17,6 +17,7 @@ import {
   type VersionResponse,
 } from "./types.js";
 import { resolveServerName, SERVER_VERSION } from "./version.js";
+import { VexEventsProxyCache, type VexEventsCacheOptions } from "./vexevents-cache.js";
 
 const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -193,11 +194,19 @@ export function isAllowedOrigin(origin: string, envOrigins?: string): boolean {
   return false;
 }
 
-export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvider?: PhotoBlobStore) {
+export interface SyncAppOptions {
+  vexEventsCache?: VexEventsCacheOptions;
+}
+
+export function createSyncApp(
+  storageProvider: StorageAdapter,
+  photoStoreProvider?: PhotoBlobStore,
+  options?: SyncAppOptions
+) {
   const app = new Hono<AppEnv>();
 
-  // In-memory cache for vexevents proxy
-  const cacheMap = new Map<string, { body: string; status: number; contentType: string; expires: number }>();
+  // Bounded LRU + optional edge cache (Cloudflare caches.default) for vexevents proxy
+  const vexEventsCache = new VexEventsProxyCache(options?.vexEventsCache);
 
   function cacheDurationSeconds(path: string, bodyText?: string): number {
     if (/(^|\/)(matches|rankings|skills|awards)(\/|$)/.test(path)) return 60; // 1 min
@@ -317,21 +326,31 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
     const refreshParam = url.searchParams.get("refresh");
     const forceRefresh =
       (refreshParam !== null && refreshParam !== "0" && refreshParam !== "false") ||
-      Boolean(c.req.header("Cache-Control")?.includes("no-cache"));
+      Boolean(c.req.header("Cache-Control")?.toLowerCase().includes("no-cache"));
 
     const cleanSearchParams = new URLSearchParams(url.searchParams);
     cleanSearchParams.delete("refresh");
     const cleanSearchStr = cleanSearchParams.toString();
     const cleanSearch = cleanSearchStr ? `?${cleanSearchStr}` : "";
-    const cacheKey = `${rawPath}${cleanSearch}`;
 
-    const now = Date.now();
-    const cached = !forceRefresh ? cacheMap.get(cacheKey) : undefined;
-    if (cached && cached.expires > now) {
-      c.header("Content-Type", cached.contentType);
-      c.header("Cache-Control", `public, max-age=${Math.floor((cached.expires - now) / 1000)}`);
+    const canonicalSearchParams = new URLSearchParams(cleanSearchParams);
+    canonicalSearchParams.sort();
+    const canonicalSearchStr = canonicalSearchParams.toString();
+    const canonicalSearch = canonicalSearchStr ? `?${canonicalSearchStr}` : "";
+    const cacheKey = `${rawPath}${canonicalSearch}`;
+
+    const cached = !forceRefresh
+      ? await vexEventsCache.get(cacheKey, rawPath, canonicalSearch)
+      : undefined;
+    if (cached) {
+      const remainingSecs = Math.max(
+        0,
+        Math.floor((cached.entry.expires - vexEventsCache.now()) / 1000)
+      );
+      c.header("Content-Type", cached.entry.contentType);
+      c.header("Cache-Control", `public, max-age=${remainingSecs}`);
       c.header("X-RoboRef-Cache", "HIT");
-      return c.body(cached.body, cached.status as any);
+      return c.body(cached.entry.body, cached.entry.status as any);
     }
 
     const rawEnvKey =
@@ -388,12 +407,22 @@ export function createSyncApp(storageProvider: StorageAdapter, photoStoreProvide
 
       if (response.ok) {
         const ttlSecs = cacheDurationSeconds(rawPath, bodyText);
-        cacheMap.set(cacheKey, {
-          body: bodyText,
-          status,
-          contentType,
-          expires: now + ttlSecs * 1000,
-        });
+        let waitUntil: ((promise: Promise<unknown>) => void) | undefined;
+        try {
+          const execCtx = c.executionCtx;
+          if (execCtx && typeof execCtx.waitUntil === "function") {
+            waitUntil = (promise) => execCtx.waitUntil(promise);
+          }
+        } catch {
+          // No ExecutionContext outside Cloudflare Workers
+        }
+        await vexEventsCache.set(
+          cacheKey,
+          rawPath,
+          canonicalSearch,
+          { body: bodyText, status, contentType, ttlSecs },
+          waitUntil
+        );
         if (forceRefresh) {
           c.header("Cache-Control", "no-cache, no-store, must-revalidate");
         } else {
