@@ -8,7 +8,9 @@ import {
   MAX_ESCALATE_TO_DQ_THRESHOLD,
   MAX_PHOTO_SIZE_BYTES,
   MAX_PHOTOS_PER_NOTE,
+  MAX_SHARE_CODE_ATTEMPTS,
   MIN_ESCALATE_TO_DQ_THRESHOLD,
+  isShareIdCollisionError,
   type HealthResponse,
   type PhotoBlobStore,
   type ShareSessionRecord,
@@ -375,6 +377,8 @@ export function isAllowedOrigin(origin: string, envOrigins?: string): boolean {
 export interface SyncAppOptions {
   vexEventsCache?: VexEventsCacheOptions;
   shareEvents?: ShareEventNotifier;
+  generateShareCode?: () => string;
+  maxShareCodeAttempts?: number;
 }
 
 export function createSyncApp(
@@ -881,6 +885,14 @@ export function createSyncApp(
     });
   });
 
+  const nextShareCode = options?.generateShareCode ?? generateShareCode;
+  const maxShareCodeAttempts =
+    options?.maxShareCodeAttempts &&
+    Number.isInteger(options.maxShareCodeAttempts) &&
+    options.maxShareCodeAttempts >= 1
+      ? options.maxShareCodeAttempts
+      : MAX_SHARE_CODE_ATTEMPTS;
+
   function generateShareCode(): string {
     const chars = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
     const bytes = new Uint8Array(6);
@@ -977,24 +989,45 @@ export function createSyncApp(
     }
 
     const now = Date.now();
-    const shareId = generateShareCode();
-    const session = await storage.createShareSession({
-      id: shareId,
-      sku: body.sku,
-      adminDeviceId: body.adminDeviceId,
-      adminRefereeName: body.adminRefereeName,
-      createdAt: now,
-      updatedAt: now,
-      ...(parsedThreshold !== undefined ? { escalateToDqThreshold: parsedThreshold } : {}),
-      participants: [
+    let session: ShareSessionRecord | null = null;
+    for (let attempt = 0; attempt < maxShareCodeAttempts; attempt++) {
+      const shareId = nextShareCode();
+      try {
+        session = await storage.createShareSession({
+          id: shareId,
+          sku: body.sku,
+          adminDeviceId: body.adminDeviceId,
+          adminRefereeName: body.adminRefereeName,
+          createdAt: now,
+          updatedAt: now,
+          ...(parsedThreshold !== undefined ? { escalateToDqThreshold: parsedThreshold } : {}),
+          participants: [
+            {
+              deviceId: body.adminDeviceId,
+              refereeName: body.adminRefereeName,
+              role: "admin",
+              joinedAt: now,
+            },
+          ],
+        });
+        break;
+      } catch (err) {
+        if (isShareIdCollisionError(err)) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    if (!session) {
+      return c.json(
         {
-          deviceId: body.adminDeviceId,
-          refereeName: body.adminRefereeName,
-          role: "admin",
-          joinedAt: now,
+          error: "SHARE_CODE_COLLISION",
+          message: "Unable to generate a unique share code. Please try again.",
         },
-      ],
-    });
+        503
+      );
+    }
 
     return c.json({
       success: true,

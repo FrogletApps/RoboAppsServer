@@ -4,6 +4,8 @@ import { createSyncApp, purgeExpiredSessions, resolveSessionRetentionDays } from
 import { LocalSqliteAdapter } from "../src/adapters/local-sqlite.js";
 import {
   DEFAULT_SESSION_RETENTION_DAYS,
+  MAX_SHARE_CODE_ATTEMPTS,
+  ShareIdCollisionError,
   type StorageAdapter,
   type ShareSessionRecord,
   type ShareSessionSettingsUpdate,
@@ -36,6 +38,9 @@ class MockShareStorageAdapter implements StorageAdapter {
     return { latestVersion: maxVer };
   }
   async createShareSession(session: ShareSessionRecord): Promise<ShareSessionRecord> {
+    if (this.shareSessions.some((s) => s.id === session.id)) {
+      throw new ShareIdCollisionError(session.id);
+    }
     this.shareSessions.push(session);
     return session;
   }
@@ -1284,5 +1289,177 @@ describe("Secure Share Server Endpoints", () => {
     const expiredJson = await expiredRes.json();
     assert.strictEqual(expiredJson.expired, true);
     assert.strictEqual(expiredJson.ended, true);
+  });
+
+  it("POST /api/share/create retries with a fresh code on collision without overwriting active session", async () => {
+    const storage = new LocalSqliteAdapter(":memory:");
+    await storage.init();
+
+    const existingSession: ShareSessionRecord = {
+      id: "COLLID",
+      sku: "RE-VRC-26-1001",
+      adminDeviceId: "dev-alice",
+      adminRefereeName: "Alice",
+      createdAt: 1000,
+      updatedAt: 1500,
+      participants: [{ deviceId: "dev-alice", refereeName: "Alice", role: "admin", joinedAt: 1000 }],
+    };
+    await storage.createShareSession(existingSession);
+    await storage.applyNoteChanges(
+      "RE-VRC-26-1001",
+      [
+        {
+          id: "active-note-1",
+          sku: "RE-VRC-26-1001",
+          teamNumber: "1234A",
+          ruleCodes: ["G1"],
+          severity: "minor",
+          notes: "Keep safe",
+          refereeName: "Alice",
+          deviceId: "dev-alice",
+          createdAt: 1000,
+          updatedAt: 1000,
+          isDeleted: false,
+          version: 0,
+        },
+      ],
+      "COLLID"
+    );
+
+    const codes = ["COLLID", "FRESH2"];
+    let idx = 0;
+    const app = createSyncApp(storage, storage, {
+      generateShareCode: () => codes[idx++],
+    });
+
+    const res = await app.request("/api/share/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sku: "RE-VRC-26-2002",
+        adminDeviceId: "dev-bob",
+        adminRefereeName: "Bob",
+      }),
+    });
+
+    assert.strictEqual(res.status, 200);
+    const json = await res.json();
+    assert.strictEqual(json.success, true);
+    assert.strictEqual(json.session.id, "FRESH2");
+    assert.strictEqual(idx, 2);
+
+    const preserved = await storage.getShareSession("COLLID");
+    assert.deepStrictEqual(preserved, existingSession);
+    const notes = await storage.getNotesSince("RE-VRC-26-1001", 0, "COLLID");
+    assert.strictEqual(notes.length, 1);
+    assert.strictEqual(notes[0].notes, "Keep safe");
+  });
+
+  it("POST /api/share/create regenerates a fresh code when colliding with an expired session", async () => {
+    const storage = new LocalSqliteAdapter(":memory:");
+    await storage.init();
+
+    const thirtyOneDaysAgo = Date.now() - 31 * 24 * 60 * 60 * 1000;
+    const expiredSession: ShareSessionRecord = {
+      id: "EXPCLD",
+      sku: "RE-VRC-26-OLD1",
+      adminDeviceId: "dev-old",
+      adminRefereeName: "Old Host",
+      createdAt: thirtyOneDaysAgo,
+      updatedAt: thirtyOneDaysAgo,
+      participants: [{ deviceId: "dev-old", refereeName: "Old Host", role: "admin", joinedAt: thirtyOneDaysAgo }],
+    };
+    await storage.createShareSession(expiredSession);
+
+    const codes = ["EXPCLD", "FRESH3"];
+    let idx = 0;
+    const app = createSyncApp(storage, storage, {
+      generateShareCode: () => codes[idx++],
+    });
+
+    const res = await app.request("/api/share/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sku: "RE-VRC-26-NEW1",
+        adminDeviceId: "dev-new",
+        adminRefereeName: "New Host",
+      }),
+    });
+
+    assert.strictEqual(res.status, 200);
+    const json = await res.json();
+    assert.strictEqual(json.success, true);
+    assert.strictEqual(json.session.id, "FRESH3");
+    assert.strictEqual(idx, 2);
+
+    // Expired session was not overwritten or reused
+    const oldRow = await storage.getShareSession("EXPCLD");
+    assert.deepStrictEqual(oldRow, expiredSession);
+  });
+
+  it("POST /api/share/create returns 503 after exhausting retry attempts on repeated collisions", async () => {
+    const storage = new LocalSqliteAdapter(":memory:");
+    await storage.init();
+
+    const existingSession: ShareSessionRecord = {
+      id: "TAKEN1",
+      sku: "RE-VRC-26-TAKEN",
+      adminDeviceId: "dev-alice",
+      adminRefereeName: "Alice",
+      createdAt: 1000,
+      updatedAt: 1000,
+      participants: [{ deviceId: "dev-alice", refereeName: "Alice", role: "admin", joinedAt: 1000 }],
+    };
+    await storage.createShareSession(existingSession);
+
+    let attempts = 0;
+    const app = createSyncApp(storage, storage, {
+      generateShareCode: () => {
+        attempts += 1;
+        return "TAKEN1";
+      },
+    });
+
+    const res = await app.request("/api/share/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sku: "RE-VRC-26-OTHER",
+        adminDeviceId: "dev-bob",
+        adminRefereeName: "Bob",
+      }),
+    });
+
+    assert.strictEqual(res.status, 503);
+    const json = await res.json();
+    assert.strictEqual(json.error, "SHARE_CODE_COLLISION");
+    assert.strictEqual(attempts, MAX_SHARE_CODE_ATTEMPTS);
+
+    const preserved = await storage.getShareSession("TAKEN1");
+    assert.deepStrictEqual(preserved, existingSession);
+  });
+
+  it("POST /api/share/create does not retry non-collision storage errors and returns 500", async () => {
+    const storage = new MockShareStorageAdapter();
+    let createCalls = 0;
+    storage.createShareSession = async () => {
+      createCalls += 1;
+      throw new Error("Database unavailable");
+    };
+
+    const app = createSyncApp(storage);
+    const res = await app.request("/api/share/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sku: "RE-VRC-26-ERR",
+        adminDeviceId: "dev-bob",
+        adminRefereeName: "Bob",
+      }),
+    });
+
+    assert.strictEqual(res.status, 500);
+    assert.strictEqual(createCalls, 1);
   });
 });
