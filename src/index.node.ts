@@ -7,6 +7,7 @@ import {
   resolveSessionRetentionDays,
 } from "./core/app.js";
 import { resolveServerName, SERVER_VERSION } from "./core/version.js";
+import { InMemoryShareEventHub } from "./core/sse-hub.js";
 import { LocalSqliteAdapter } from "./adapters/local-sqlite.js";
 import dotenv from "dotenv";
 
@@ -21,10 +22,18 @@ const sessionRetentionDays = resolveSessionRetentionDays(process.env.SESSION_RET
 const storage = new LocalSqliteAdapter(dbPath);
 await storage.init();
 
+const shareEvents = new InMemoryShareEventHub();
+
 // Purge expired sessions and photos on startup and once daily
 const runDailyPurge = async () => {
   try {
-    const sessionResult = await purgeExpiredSessions(storage, storage, sessionRetentionDays);
+    const sessionResult = await purgeExpiredSessions(
+      storage,
+      storage,
+      sessionRetentionDays,
+      Date.now(),
+      shareEvents
+    );
     if (sessionResult.purgedSessions > 0) {
       console.log(
         `[${serverName}] Closed ${sessionResult.purgedSessions} inactive share session(s) older than ${sessionRetentionDays} days (removed ${sessionResult.purgedPhotos} associated photo(s)).`
@@ -42,7 +51,13 @@ await runDailyPurge();
 const purgeTimer = setInterval(runDailyPurge, 24 * 60 * 60 * 1000);
 purgeTimer.unref?.();
 
-const app = createSyncApp(storage, storage);
+const app = createSyncApp(storage, storage, { shareEvents });
+
+const handleShutdown = () => {
+  shareEvents.closeAll();
+};
+process.once("SIGINT", handleShutdown);
+process.once("SIGTERM", handleShutdown);
 
 console.log(`[${serverName} ${SERVER_VERSION}] Initialized with SQLite database: ${dbPath}`);
 console.log(`[${serverName} ${SERVER_VERSION}] Listening on http://0.0.0.0:${port}`);

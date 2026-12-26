@@ -20,6 +20,7 @@ import {
 } from "./types.js";
 import { resolveServerName, SERVER_VERSION } from "./version.js";
 import { VexEventsProxyCache, type VexEventsCacheOptions } from "./vexevents-cache.js";
+import type { ShareEventNotifier } from "./realtime.js";
 
 const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -113,7 +114,8 @@ export async function purgeExpiredSessions(
   storage: StorageAdapter,
   photoStore: PhotoBlobStore | undefined,
   retentionDays: number = DEFAULT_SESSION_RETENTION_DAYS,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  shareEvents?: ShareEventNotifier
 ): Promise<{ purgedSessions: number; purgedSessionIds: string[]; purgedPhotos: number }> {
   if (!storage.purgeExpiredSessions) {
     return { purgedSessions: 0, purgedSessionIds: [], purgedPhotos: 0 };
@@ -123,6 +125,15 @@ export async function purgeExpiredSessions(
   const { purgedSessionIds, deletedPhotoKeys } = await storage.purgeExpiredSessions(cutoffMs);
   if (deletedPhotoKeys.length > 0 && photoStore) {
     await photoStore.delete(deletedPhotoKeys);
+  }
+  if (shareEvents && purgedSessionIds.length > 0) {
+    for (const sessionId of purgedSessionIds) {
+      try {
+        await Promise.resolve(shareEvents.closeSession(sessionId, "expired"));
+      } catch (err) {
+        console.error("Failed to close expired share session event stream:", err);
+      }
+    }
   }
   return {
     purgedSessions: purgedSessionIds.length,
@@ -135,6 +146,7 @@ export interface AppEnv {
   Bindings?: {
     DB?: any;
     PHOTOS_BUCKET?: any;
+    SHARE_SESSION_HUB?: any;
     ENVIRONMENT?: string;
     SERVER_NAME?: string;
     PHOTO_RETENTION_DAYS?: string;
@@ -150,29 +162,199 @@ export interface AppEnv {
   };
 }
 
-export function isAllowedOrigin(origin: string, envOrigins?: string): boolean {
-  if (!origin) return false;
+const STRICT_ORIGIN_REGEX = /^(https?):\/\/([^/\s?#@]+)$/i;
+const DNS_LABEL_REGEX = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const ORIGIN_PATTERN_REGEX = /^(https?):\/\/([^/\s?#@:]+)(?::(\d+|\*))?$/i;
 
-  // Explicit custom origins via environment variable (comma-separated or wildcard)
+interface ParsedOrigin {
+  protocol: "http:" | "https:";
+  hostname: string;
+  port: string;
+}
+
+function parseStrictOrigin(origin: string): ParsedOrigin | null {
+  if (!origin || !STRICT_ORIGIN_REGEX.test(origin)) {
+    return null;
+  }
+
+  let url: URL;
+  try {
+    url = new URL(origin);
+  } catch {
+    return null;
+  }
+
+  if (
+    (url.protocol !== "http:" && url.protocol !== "https:") ||
+    url.username ||
+    url.password ||
+    url.pathname !== "/" ||
+    url.search ||
+    url.hash
+  ) {
+    return null;
+  }
+
+  return {
+    protocol: url.protocol,
+    hostname: url.hostname.toLowerCase(),
+    port: url.port,
+  };
+}
+
+function isValidDnsHostname(hostname: string): boolean {
+  return (
+    hostname.length > 0 &&
+    hostname.length <= 253 &&
+    hostname.split(".").every((label) => DNS_LABEL_REGEX.test(label))
+  );
+}
+
+function escapeRegexLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function matchDnsLabel(hostLabel: string, patternLabel: string): boolean {
+  if (!patternLabel.includes("*")) {
+    return hostLabel === patternLabel;
+  }
+  if (patternLabel === "*") {
+    return true;
+  }
+
+  const parts = patternLabel.split("*");
+  if (parts.length > 3) {
+    return false;
+  }
+
+  const regex = new RegExp(`^${parts.map(escapeRegexLiteral).join("[a-z0-9-]+")}$`);
+  return regex.test(hostLabel);
+}
+
+function matchHostnamePattern(hostname: string, patternHost: string): boolean {
+  if (!patternHost.includes("*")) {
+    return hostname === patternHost;
+  }
+
+  if (
+    !/^[a-z0-9.*-]+$/.test(patternHost) ||
+    patternHost.startsWith(".") ||
+    patternHost.endsWith(".") ||
+    patternHost.includes("..") ||
+    patternHost.includes("**")
+  ) {
+    return false;
+  }
+
+  const patternLabels = patternHost.split(".");
+  if (patternLabels.length < 2 || patternLabels[patternLabels.length - 1].includes("*")) {
+    return false;
+  }
+
+  if (!isValidDnsHostname(hostname)) {
+    return false;
+  }
+
+  const hostLabels = hostname.split(".");
+  if (patternLabels[0] === "*") {
+    const restPattern = patternLabels.slice(1);
+    if (hostLabels.length <= restPattern.length) {
+      return false;
+    }
+    const suffixHostLabels = hostLabels.slice(hostLabels.length - restPattern.length);
+    return restPattern.every((pLabel, i) => matchDnsLabel(suffixHostLabels[i], pLabel));
+  }
+
+  if (hostLabels.length !== patternLabels.length) {
+    return false;
+  }
+
+  return patternLabels.every((pLabel, i) => matchDnsLabel(hostLabels[i], pLabel));
+}
+
+function matchesAllowedOriginPattern(parsed: ParsedOrigin, rawPattern: string): boolean {
+  const pattern = rawPattern.trim().toLowerCase();
+  if (!pattern) {
+    return false;
+  }
+  if (pattern === "*") {
+    return true;
+  }
+
+  const match = ORIGIN_PATTERN_REGEX.exec(pattern);
+  if (!match) {
+    return false;
+  }
+
+  const patternProtocol = `${match[1]}:`;
+  if (patternProtocol !== parsed.protocol) {
+    return false;
+  }
+
+  const patternPortRaw = match[3];
+  if (patternPortRaw !== "*") {
+    const portNum = patternPortRaw !== undefined ? Number(patternPortRaw) : undefined;
+    if (portNum !== undefined && (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535)) {
+      return false;
+    }
+    const normalizedPatternPort =
+      portNum === undefined ||
+      (patternProtocol === "https:" && portNum === 443) ||
+      (patternProtocol === "http:" && portNum === 80)
+        ? ""
+        : String(portNum);
+    if (parsed.port !== normalizedPatternPort) {
+      return false;
+    }
+  }
+
+  return matchHostnamePattern(parsed.hostname, match[2]);
+}
+
+function isPrivateIpv4(hostname: string): boolean {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
+  if (!match) {
+    return false;
+  }
+
+  const octets = match.slice(1).map((part) => Number(part));
+  if (octets.some((octet) => octet < 0 || octet > 255)) {
+    return false;
+  }
+
+  const [a, b] = octets;
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
+export function isAllowedOrigin(origin: string, envOrigins?: string): boolean {
+  const parsed = parseStrictOrigin(origin);
+  if (!parsed) return false;
+
+  // Explicit custom origins via environment variable (comma-separated, exact, or wildcard)
   if (envOrigins) {
-    const allowedList = envOrigins.split(",").map((s) => s.trim().toLowerCase());
-    if (allowedList.includes("*") || allowedList.includes(origin.toLowerCase())) {
+    const allowedList = envOrigins.split(",");
+    if (allowedList.some((entry) => matchesAllowedOriginPattern(parsed, entry))) {
       return true;
     }
   }
 
   // Official RoboRef & Volunteer Hub domains
-  if (
-    /^https:\/\/(.*\.)?roboref\.app(:\d+)?$/i.test(origin) ||
-    /^https:\/\/(.*\.)?roboref\.fyi(:\d+)?$/i.test(origin) ||
-    /^https:\/\/(.*\.)?robovolunteers\.link(:\d+)?$/i.test(origin) ||
-    /^https:\/\/roboref-volunteer-hub\.james-pearson\.workers\.dev(:\d+)?$/i.test(origin)
-  ) {
-    return true;
+  if (parsed.protocol === "https:" && isValidDnsHostname(parsed.hostname)) {
+    if (
+      parsed.hostname === "roboref.app" ||
+      parsed.hostname.endsWith(".roboref.app") ||
+      parsed.hostname === "roboref.fyi" ||
+      parsed.hostname.endsWith(".roboref.fyi") ||
+      parsed.hostname === "robovolunteers.link" ||
+      parsed.hostname.endsWith(".robovolunteers.link") ||
+      parsed.hostname === "roboref-volunteer-hub.james-pearson.workers.dev"
+    ) {
+      return true;
+    }
   }
 
   // Localhost & Loopback addresses
-  if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) {
+  if (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1") {
     return true;
   }
 
@@ -180,16 +362,12 @@ export function isAllowedOrigin(origin: string, envOrigins?: string): boolean {
   // 10.0.0.0 – 10.255.255.255
   // 172.16.0.0 – 172.31.255.255
   // 192.168.0.0 – 192.168.255.255
-  if (
-    /^https?:\/\/(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})(:\d+)?$/i.test(
-      origin
-    )
-  ) {
+  if (isPrivateIpv4(parsed.hostname)) {
     return true;
   }
 
   // mDNS local hostnames (e.g., http://roboref.local:3000)
-  if (/^https?:\/\/([a-zA-Z0-9-]+\.)*local(:\d+)?$/i.test(origin)) {
+  if (isValidDnsHostname(parsed.hostname) && parsed.hostname.endsWith(".local")) {
     return true;
   }
 
@@ -198,6 +376,7 @@ export function isAllowedOrigin(origin: string, envOrigins?: string): boolean {
 
 export interface SyncAppOptions {
   vexEventsCache?: VexEventsCacheOptions;
+  shareEvents?: ShareEventNotifier;
   generateShareCode?: () => string;
   maxShareCodeAttempts?: number;
 }
@@ -208,6 +387,30 @@ export function createSyncApp(
   options?: SyncAppOptions
 ) {
   const app = new Hono<AppEnv>();
+  const shareEvents = options?.shareEvents;
+
+  async function dispatchRealtime(c: any, action: () => Promise<void> | void): Promise<void> {
+    if (!shareEvents) return;
+    const task = Promise.resolve()
+      .then(action)
+      .catch((err) => {
+        console.error("Realtime notification error:", err);
+      });
+    let waitUntil: ((promise: Promise<unknown>) => void) | undefined;
+    try {
+      const execCtx = c.executionCtx;
+      if (execCtx && typeof execCtx.waitUntil === "function") {
+        waitUntil = (promise) => execCtx.waitUntil(promise);
+      }
+    } catch {
+      // No ExecutionContext outside Cloudflare Workers
+    }
+    if (waitUntil) {
+      waitUntil(task);
+    } else {
+      await task;
+    }
+  }
 
   // Bounded LRU + optional edge cache (Cloudflare caches.default) for vexevents proxy
   const vexEventsCache = new VexEventsProxyCache(options?.vexEventsCache);
@@ -238,18 +441,30 @@ export function createSyncApp(
   app.use("*", logger());
   app.use("*", async (c, next) => {
     await next();
-    c.res.headers.set("Access-Control-Allow-Private-Network", "true");
-    c.res.headers.set("X-Server-Version", SERVER_VERSION);
+    // Cloudflare Workers 101 WebSocket upgrade responses have immutable headers.
+    if (c.res.status !== 101) {
+      c.res.headers.set("Access-Control-Allow-Private-Network", "true");
+      c.res.headers.set("X-Server-Version", SERVER_VERSION);
+    }
   });
-  app.use("*", (c, next) => {
-    const corsHandler = cors({
-      origin: (origin, c) => {
-        if (!origin) return undefined;
-        const envOrigins =
-          (c.env as any)?.ALLOWED_ORIGINS ||
-          (c.env as any)?.CORS_ORIGIN ||
-          (typeof process !== "undefined" ? process.env?.ALLOWED_ORIGINS || process.env?.CORS_ORIGIN : undefined);
+  app.use("*", async (c, next) => {
+    const envOrigins =
+      (c.env as any)?.ALLOWED_ORIGINS ||
+      (c.env as any)?.CORS_ORIGIN ||
+      (typeof process !== "undefined" ? process.env?.ALLOWED_ORIGINS || process.env?.CORS_ORIGIN : undefined);
 
+    if (c.req.header("Upgrade")?.toLowerCase() === "websocket") {
+      const origin = c.req.header("Origin");
+      if (origin && !isAllowedOrigin(origin, envOrigins)) {
+        return c.json({ error: "Origin not allowed" }, 403);
+      }
+      await next();
+      return;
+    }
+
+    const corsHandler = cors({
+      origin: (origin) => {
+        if (!origin) return undefined;
         return isAllowedOrigin(origin, envOrigins) ? origin : undefined;
       },
       allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
@@ -455,16 +670,24 @@ export function createSyncApp(
     photoStore: PhotoBlobStore | undefined,
     session: ShareSessionRecord,
     retentionDays: number,
-    nowMs: number = Date.now()
+    nowMs: number = Date.now(),
+    notifier: ShareEventNotifier | undefined = shareEvents
   ): Promise<boolean> {
     if (!isSessionExpired(session, retentionDays, nowMs)) {
       return false;
     }
     try {
       if (storage.purgeExpiredSessions) {
-        await purgeExpiredSessions(storage, photoStore, retentionDays, nowMs);
+        await purgeExpiredSessions(storage, photoStore, retentionDays, nowMs, notifier);
       } else {
         await storage.deleteShareSession(session.id);
+        if (notifier) {
+          try {
+            await Promise.resolve(notifier.closeSession(session.id, "expired"));
+          } catch (notifyErr) {
+            console.error("Failed to close expired share session event stream:", notifyErr);
+          }
+        }
       }
     } catch (err) {
       console.error("Failed to lazily purge expired share session:", err);
@@ -477,7 +700,8 @@ export function createSyncApp(
     photoStore: PhotoBlobStore | undefined,
     sessions: ShareSessionRecord[],
     retentionDays: number,
-    nowMs: number = Date.now()
+    nowMs: number = Date.now(),
+    notifier: ShareEventNotifier | undefined = shareEvents
   ): Promise<ShareSessionRecord[]> {
     const active: ShareSessionRecord[] = [];
     const expired: ShareSessionRecord[] = [];
@@ -491,10 +715,17 @@ export function createSyncApp(
     if (expired.length > 0) {
       try {
         if (storage.purgeExpiredSessions) {
-          await purgeExpiredSessions(storage, photoStore, retentionDays, nowMs);
+          await purgeExpiredSessions(storage, photoStore, retentionDays, nowMs, notifier);
         } else {
           for (const session of expired) {
             await storage.deleteShareSession(session.id);
+            if (notifier) {
+              try {
+                await Promise.resolve(notifier.closeSession(session.id, "expired"));
+              } catch (notifyErr) {
+                console.error("Failed to close expired share session event stream:", notifyErr);
+              }
+            }
           }
         }
       } catch (err) {
@@ -630,8 +861,20 @@ export function createSyncApp(
     }
 
     const result = await storage.applyNoteChanges(body.sku, body.changes, auth.shareId);
-    if (body.changes.length > 0 && storage.touchShareSession) {
-      await storage.touchShareSession(auth.shareId, Date.now());
+    if (body.changes.length > 0) {
+      if (storage.touchShareSession) {
+        await storage.touchShareSession(auth.shareId, Date.now());
+      }
+      await dispatchRealtime(c, () =>
+        shareEvents!.notify({
+          type: "notes_changed",
+          shareId: auth.shareId,
+          sku: body.sku,
+          timestamp: Date.now(),
+          actorDeviceId: auth.deviceId,
+          latestVersion: result.latestVersion,
+        })
+      );
     }
 
     return c.json({
@@ -792,6 +1035,75 @@ export function createSyncApp(
     });
   });
 
+  // Real-time change notification stream (SSE on Node.js / WebSocket on Cloudflare Workers)
+  app.get("/api/share/events", async (c) => {
+    if (!shareEvents) {
+      return c.json(
+        {
+          error: "REALTIME_UNAVAILABLE",
+          fallbackToPolling: true,
+          message: "Real-time sync notifications are not configured on this server",
+        },
+        501
+      );
+    }
+
+    const shareId = c.req.query("shareId")?.trim().toUpperCase();
+    const deviceId = c.req.query("deviceId")?.trim();
+    const sku = c.req.query("sku")?.trim();
+
+    if (!shareId || !deviceId) {
+      return c.json(
+        { error: "Missing required query parameters: shareId and deviceId" },
+        400
+      );
+    }
+
+    const storage = c.get("storage");
+    const photoStore = c.get("photoStore");
+    const sessionRetentionDays = resolveSessionRetentionDays(c.env?.SESSION_RETENTION_DAYS);
+    const session = await storage.getShareSession(shareId);
+
+    if (!session) {
+      return c.json({ error: "Share session not found or has ended", ended: true }, 404);
+    }
+
+    if (
+      await expireSessionIfNeeded(
+        storage,
+        photoStore,
+        session,
+        sessionRetentionDays,
+        Date.now(),
+        shareEvents
+      )
+    ) {
+      return c.json(
+        { error: "Share session has expired due to inactivity", expired: true, ended: true },
+        410
+      );
+    }
+
+    if (sku && session.sku.trim().toUpperCase() !== sku.toUpperCase()) {
+      return c.json({ error: "Share session does not match event SKU" }, 403);
+    }
+
+    const isMember =
+      session.adminDeviceId === deviceId ||
+      session.participants.some((p) => p.deviceId === deviceId);
+    if (!isMember) {
+      return c.json({ error: "Device is not a member of this share session" }, 403);
+    }
+
+    return await shareEvents.subscribe({
+      shareId: session.id,
+      sku: session.sku,
+      deviceId,
+      request: c.req.raw,
+      signal: c.req.raw.signal,
+    });
+  });
+
   // Get share session status and participants
   app.get("/api/share/status", async (c) => {
     const shareId = c.req.query("shareId");
@@ -867,6 +1179,20 @@ export function createSyncApp(
       role: session.adminDeviceId === body.deviceId ? "admin" : "member",
       joinedAt: Date.now(),
     });
+
+    if (updated) {
+      await dispatchRealtime(c, () =>
+        shareEvents!.notify({
+          type: "session_updated",
+          shareId: updated.id,
+          sku: updated.sku,
+          timestamp: Date.now(),
+          actorDeviceId: body.deviceId,
+          targetDeviceId: body.deviceId,
+          action: "joined",
+        })
+      );
+    }
 
     return c.json({
       success: true,
@@ -992,6 +1318,23 @@ export function createSyncApp(
       )
       .map((s) => withSessionExpiry(s, sessionRetentionDays));
 
+    if (updatedSessions.length > 0) {
+      const actorDeviceId = hasAdminDeviceId ? adminDeviceId : deviceId;
+      await dispatchRealtime(c, async () => {
+        for (const s of updatedSessions) {
+          await shareEvents!.notify({
+            type: "session_updated",
+            shareId: s.id,
+            sku: s.sku,
+            timestamp: Date.now(),
+            actorDeviceId,
+            targetDeviceId: deviceId,
+            action: "renamed",
+          });
+        }
+      });
+    }
+
     return c.json({
       success: true,
       session: updatedSessions[0] || null,
@@ -1058,6 +1401,17 @@ export function createSyncApp(
       return c.json({ error: "Share session not found", ended: true }, 404);
     }
 
+    await dispatchRealtime(c, () =>
+      shareEvents!.notify({
+        type: "session_updated",
+        shareId: updated.id,
+        sku: updated.sku,
+        timestamp: Date.now(),
+        actorDeviceId: adminDeviceId,
+        action: "settings_updated",
+      })
+    );
+
     return c.json({
       success: true,
       session: withSessionExpiry(updated, sessionRetentionDays),
@@ -1078,6 +1432,7 @@ export function createSyncApp(
     const storage = c.get("storage");
     const photoStore = c.get("photoStore");
     const sessionRetentionDays = resolveSessionRetentionDays(c.env?.SESSION_RETENTION_DAYS);
+    const normalizedShareId = body.shareId.trim().toUpperCase();
     try {
       const existing = await storage.getShareSession(body.shareId);
       if (existing && (await expireSessionIfNeeded(storage, photoStore, existing, sessionRetentionDays))) {
@@ -1094,6 +1449,28 @@ export function createSyncApp(
         } catch (photoErr) {
           console.error("Failed to purge share photos from blob store:", photoErr);
         }
+      }
+      if (result.deleted) {
+        await dispatchRealtime(c, () =>
+          shareEvents!.closeSession(normalizedShareId, "closed")
+        );
+      } else {
+        await dispatchRealtime(c, async () => {
+          await shareEvents!.disconnectParticipant(
+            normalizedShareId,
+            body.deviceId,
+            "left"
+          );
+          await shareEvents!.notify({
+            type: "session_updated",
+            shareId: result.session?.id ?? normalizedShareId,
+            sku: result.session?.sku ?? existing?.sku,
+            timestamp: Date.now(),
+            actorDeviceId: body.deviceId,
+            targetDeviceId: body.deviceId,
+            action: "left",
+          });
+        });
       }
       return c.json({
         success: true,
@@ -1152,6 +1529,22 @@ export function createSyncApp(
 
     try {
       const result = await storage.removeParticipant(body.shareId, body.targetDeviceId);
+      await dispatchRealtime(c, async () => {
+        await shareEvents!.disconnectParticipant(
+          session.id,
+          body.targetDeviceId,
+          "removed"
+        );
+        await shareEvents!.notify({
+          type: "session_updated",
+          shareId: session.id,
+          sku: session.sku,
+          timestamp: Date.now(),
+          actorDeviceId: body.adminDeviceId,
+          targetDeviceId: body.targetDeviceId,
+          action: "removed",
+        });
+      });
       return c.json({
         success: true,
         session: result.session ? withSessionExpiry(result.session, sessionRetentionDays) : null,
@@ -1283,6 +1676,19 @@ export function createSyncApp(
       console.error("Failed to save incident photo:", err);
       return c.json({ error: "Failed to store photo" }, 500);
     }
+
+    await dispatchRealtime(c, () =>
+      shareEvents!.notify({
+        type: "photo_changed",
+        shareId: auth.shareId,
+        sku,
+        timestamp: Date.now(),
+        actorDeviceId: auth.deviceId,
+        photoId: id,
+        noteId,
+        action: "uploaded",
+      })
+    );
 
     return c.json({
       success: true,
@@ -1421,6 +1827,19 @@ export function createSyncApp(
     if (storage.touchShareSession) {
       await storage.touchShareSession(auth.shareId, Date.now());
     }
+
+    await dispatchRealtime(c, () =>
+      shareEvents!.notify({
+        type: "photo_changed",
+        shareId: auth.shareId,
+        sku,
+        timestamp: Date.now(),
+        actorDeviceId: auth.deviceId,
+        photoId: id,
+        noteId: meta.noteId,
+        action: "deleted",
+      })
+    );
 
     return c.json({ success: true, deleted: true });
   });

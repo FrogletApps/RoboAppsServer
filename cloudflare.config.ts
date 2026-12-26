@@ -1,4 +1,4 @@
-import { bindings, defineConfig, triggers } from "cf/config";
+import { bindings, defineConfig, exports as cfExports, triggers } from "cf/config";
 
 // Select mode with `--mode test` (default) or `--mode live`.
 // Deploy via:
@@ -19,6 +19,11 @@ export default defineConfig((ctx) => {
             logs: {
               enabled: true,
             },
+          },
+          exports: {
+            ShareSessionHub: cfExports.durableObject({
+              storage: "sqlite",
+            }),
           },
           triggers: [
             triggers.fetch({
@@ -65,6 +70,11 @@ export default defineConfig((ctx) => {
               enabled: true,
             },
           },
+          exports: {
+            ShareSessionHub: cfExports.durableObject({
+              storage: "sqlite",
+            }),
+          },
           triggers: [
             triggers.fetch({
               pattern: "test.roboref.app/api/*",
@@ -81,6 +91,7 @@ export default defineConfig((ctx) => {
           env: {
             ENVIRONMENT: bindings.text("test"),
             SERVER_NAME: bindings.text("RoboApps Server (Test)"),
+            ALLOWED_ORIGINS: bindings.text("https://*.james-pearson.workers.dev"),
             PHOTO_RETENTION_DAYS: bindings.text("60"),
             SESSION_RETENTION_DAYS: bindings.text("30"),
             DB: bindings.d1({

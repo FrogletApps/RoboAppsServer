@@ -261,3 +261,11 @@ export interface StorageAdapter {
   purgeExpiredPhotos?(cutoffTimestampMs: number): Promise<string[]>;
 }
 
+export type {
+  ShareEventAction,
+  ShareEventNotifier,
+  ShareEventSubscribeContext,
+  ShareEventType,
+  ShareRealtimeEvent,
+} from "./realtime.js";
+
