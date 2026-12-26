@@ -1,4 +1,4 @@
-import { bindings, defineConfig, triggers } from "cf/config";
+import { bindings, defineConfig, exports as cfExports, triggers } from "cf/config";
 
 // Select mode with `--mode test` (default) or `--mode live`.
 // Deploy via:
@@ -19,6 +19,11 @@ export default defineConfig((ctx) => {
             logs: {
               enabled: true,
             },
+          },
+          exports: {
+            ShareSessionHub: cfExports.durableObject({
+              storage: "sqlite",
+            }),
           },
           triggers: [
             triggers.fetch({
@@ -64,6 +69,11 @@ export default defineConfig((ctx) => {
             logs: {
               enabled: true,
             },
+          },
+          exports: {
+            ShareSessionHub: cfExports.durableObject({
+              storage: "sqlite",
+            }),
           },
           triggers: [
             triggers.fetch({
