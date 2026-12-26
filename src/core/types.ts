@@ -134,10 +134,12 @@ export interface SyncPullResponse {
   changes: IncidentNoteRecord[];
 }
 
+export type ShareParticipantRole = "admin" | "member";
+
 export interface ShareParticipant {
   deviceId: string;
   refereeName: string;
-  role: "admin" | "member";
+  role: ShareParticipantRole;
   joinedAt: number;
   previousNames?: string[];
 }
@@ -189,6 +191,19 @@ export interface StorageAdapter {
     shareId: string,
     deviceId: string
   ): Promise<{ session: ShareSessionRecord | null; deleted: boolean; deletedPhotoKeys?: string[] }>;
+  updateParticipantRole?(
+    shareId: string,
+    targetDeviceId: string,
+    role: ShareParticipantRole
+  ): Promise<ShareSessionRecord | null>;
+  transferAdmin?(
+    shareId: string,
+    currentAdminDeviceId: string,
+    newAdminDeviceId: string
+  ): Promise<ShareSessionRecord | null>;
+  closeShareSession?(
+    shareId: string
+  ): Promise<{ deleted: boolean; deletedPhotoKeys: string[] }>;
   updateShareSettings?(
     shareId: string,
     settings: ShareSessionSettingsUpdate

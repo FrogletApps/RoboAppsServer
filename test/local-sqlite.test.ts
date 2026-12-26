@@ -972,4 +972,292 @@ describe("LocalSqliteAdapter", () => {
 
     assert.strictEqual(await adapter.updateShareSettings("MISSING", { escalateToDqThreshold: 4 }), null);
   });
+
+  it("should support multi-admin promote/demote, primary rollover, leave rules, and rejoin role preservation", async () => {
+    const adapter = new LocalSqliteAdapter(":memory:");
+    await adapter.init();
+
+    const sku = "RE-VRC-26-MULTI";
+    await adapter.createShareSession({
+      id: "SQLADM1",
+      sku,
+      adminDeviceId: "dev-alice",
+      adminRefereeName: "Alice",
+      createdAt: 1000,
+      updatedAt: 1000,
+      participants: [
+        { deviceId: "dev-alice", refereeName: "Alice", role: "admin", joinedAt: 1000 },
+        { deviceId: "dev-bob", refereeName: "Bob", role: "member", joinedAt: 2000 },
+        { deviceId: "dev-carol", refereeName: "Carol", role: "member", joinedAt: 3000 },
+      ],
+    });
+
+    // Missing session or participant returns null
+    assert.strictEqual(await adapter.updateParticipantRole("MISSING", "dev-bob", "admin"), null);
+    assert.strictEqual(await adapter.updateParticipantRole("SQLADM1", "dev-ghost", "admin"), null);
+
+    // Last admin cannot be demoted
+    await assert.rejects(
+      () => adapter.updateParticipantRole("SQLADM1", "dev-alice", "member"),
+      { message: "CANNOT_DEMOTE_LAST_ADMIN" }
+    );
+
+    // Promote Carol then Bob (Bob has earlier joinedAt=2000)
+    await adapter.updateParticipantRole("SQLADM1", "dev-carol", "admin");
+    await adapter.updateParticipantRole("SQLADM1", "dev-bob", "admin");
+
+    // Rejoin Bob with role:"member" -> preserves admin role in SQLite
+    const rejoined = await adapter.addParticipant("SQLADM1", {
+      deviceId: "dev-bob",
+      refereeName: "Bob Updated",
+      role: "member",
+      joinedAt: 2000,
+    });
+    assert.strictEqual(
+      rejoined?.participants.find((p) => p.deviceId === "dev-bob")?.role,
+      "admin"
+    );
+    assert.strictEqual(
+      (await adapter.getShareSession("SQLADM1"))?.participants.find((p) => p.deviceId === "dev-bob")?.role,
+      "admin"
+    );
+
+    // Demote primary admin Alice -> rolls over to earliest remaining admin (Bob)
+    const afterDemoteAlice = await adapter.updateParticipantRole("SQLADM1", "dev-alice", "member");
+    assert.strictEqual(afterDemoteAlice?.adminDeviceId, "dev-bob");
+    assert.strictEqual(afterDemoteAlice?.adminRefereeName, "Bob Updated");
+
+    // Verify persisted in SQLite
+    const loadedAfterDemote = await adapter.getShareSession("SQLADM1");
+    assert.strictEqual(loadedAfterDemote?.adminDeviceId, "dev-bob");
+    assert.strictEqual(loadedAfterDemote?.adminRefereeName, "Bob Updated");
+
+    // Primary admin Bob leaves while Carol (admin) and Alice (member) remain -> rolls over to Carol
+    const bobLeave = await adapter.removeParticipant("SQLADM1", "dev-bob");
+    assert.strictEqual(bobLeave.deleted, false);
+    assert.strictEqual(bobLeave.session?.adminDeviceId, "dev-carol");
+    assert.strictEqual(bobLeave.session?.adminRefereeName, "Carol");
+    const loadedAfterBobLeave = await adapter.getShareSession("SQLADM1");
+    assert.strictEqual(loadedAfterBobLeave?.adminDeviceId, "dev-carol");
+    assert.strictEqual(loadedAfterBobLeave?.adminRefereeName, "Carol");
+
+    // Carol is now last remaining admin while Alice (member) remains -> blocked
+    await assert.rejects(
+      () => adapter.removeParticipant("SQLADM1", "dev-carol"),
+      { message: "ADMIN_CANNOT_LEAVE_WITH_ACTIVE_PARTICIPANTS" }
+    );
+
+    // Alice leaves, then Carol leaves -> session, notes, and photos purged
+    await adapter.applyNoteChanges(
+      sku,
+      [
+        {
+          id: "multi-note-1",
+          sku,
+          teamNumber: "1234A",
+          ruleCodes: ["G1"],
+          severity: "minor",
+          notes: "Cleanup check",
+          refereeName: "Carol",
+          deviceId: "dev-carol",
+          createdAt: 4000,
+          updatedAt: 4000,
+          isDeleted: false,
+          version: 0,
+        },
+      ],
+      "SQLADM1"
+    );
+    await adapter.put("photos/SQLADM1/p1.jpg", new Uint8Array([1, 2, 3]), "image/jpeg");
+    await adapter.savePhotoMeta({
+      id: "p1",
+      noteId: "multi-note-1",
+      sku,
+      shareId: "SQLADM1",
+      deviceId: "dev-carol",
+      mimeType: "image/jpeg",
+      sizeBytes: 3,
+      createdAt: 4000,
+      objectKey: "photos/SQLADM1/p1.jpg",
+    });
+
+    await adapter.removeParticipant("SQLADM1", "dev-alice");
+    const finalLeave = await adapter.removeParticipant("SQLADM1", "dev-carol");
+    assert.strictEqual(finalLeave.deleted, true);
+    assert.deepStrictEqual(finalLeave.deletedPhotoKeys, ["photos/SQLADM1/p1.jpg"]);
+    assert.strictEqual(await adapter.getShareSession("SQLADM1"), null);
+    assert.strictEqual((await adapter.getNotesSince(sku, 0, "SQLADM1")).length, 0);
+    assert.strictEqual(await adapter.get("photos/SQLADM1/p1.jpg"), null);
+  });
+
+  it("should handle legacy participants missing role when promoting and removing", async () => {
+    const adapter = new LocalSqliteAdapter(":memory:");
+    await adapter.init();
+    await adapter.createShareSession({
+      id: "SQLLEG1",
+      sku: "RE-VRC-26-LEG2",
+      adminDeviceId: "dev-legacy",
+      adminRefereeName: "Legacy Host",
+      createdAt: 1000,
+      updatedAt: 1000,
+      participants: [
+        { deviceId: "dev-legacy", refereeName: "Legacy Host", joinedAt: 1000 } as any,
+        { deviceId: "dev-peer", refereeName: "Peer", joinedAt: 2000 } as any,
+      ],
+    });
+
+    await assert.rejects(
+      () => adapter.removeParticipant("SQLLEG1", "dev-legacy"),
+      { message: "ADMIN_CANNOT_LEAVE_WITH_ACTIVE_PARTICIPANTS" }
+    );
+
+    const promoted = await adapter.updateParticipantRole("SQLLEG1", "dev-peer", "admin");
+    assert.strictEqual(
+      promoted?.participants.find((p) => p.deviceId === "dev-legacy")?.role,
+      "admin"
+    );
+    assert.strictEqual(
+      promoted?.participants.find((p) => p.deviceId === "dev-peer")?.role,
+      "admin"
+    );
+
+    const afterLeave = await adapter.removeParticipant("SQLLEG1", "dev-legacy");
+    assert.strictEqual(afterLeave.deleted, false);
+    assert.strictEqual(afterLeave.session?.adminDeviceId, "dev-peer");
+    assert.strictEqual(afterLeave.session?.adminRefereeName, "Peer");
+  });
+
+  it("should transfer admin atomically and close share session with scoped cleanup and rollback", async () => {
+    const adapter = new LocalSqliteAdapter(":memory:");
+    await adapter.init();
+
+    const sku = "RE-VRC-26-15SQL";
+    await adapter.createShareSession({
+      id: "SQLXFER1",
+      sku,
+      adminDeviceId: "dev-alice",
+      adminRefereeName: "Alice",
+      createdAt: 1000,
+      updatedAt: 1000,
+      participants: [
+        { deviceId: "dev-alice", refereeName: "Alice", role: "admin", joinedAt: 1000 },
+        { deviceId: "dev-bob", refereeName: "Bob", role: "member", joinedAt: 2000 },
+      ],
+    });
+    await adapter.createShareSession({
+      id: "SQLKEEP2",
+      sku,
+      adminDeviceId: "dev-eve",
+      adminRefereeName: "Eve",
+      createdAt: 1000,
+      updatedAt: 1000,
+      participants: [
+        { deviceId: "dev-eve", refereeName: "Eve", role: "admin", joinedAt: 1000 },
+      ],
+    });
+
+    // Missing session / target / self-transfer
+    assert.strictEqual(await adapter.transferAdmin("MISSING", "dev-alice", "dev-bob"), null);
+    assert.strictEqual(await adapter.transferAdmin("SQLXFER1", "dev-alice", "dev-ghost"), null);
+    await assert.rejects(
+      () => adapter.transferAdmin("SQLXFER1", "dev-alice", "dev-alice"),
+      { message: "CANNOT_TRANSFER_ADMIN_TO_SELF" }
+    );
+
+    // Valid transfer persists in SQLite
+    const transferred = await adapter.transferAdmin("SQLXFER1", "dev-alice", "dev-bob");
+    assert.strictEqual(transferred?.adminDeviceId, "dev-bob");
+    assert.strictEqual(transferred?.adminRefereeName, "Bob");
+    const loaded = await adapter.getShareSession("SQLXFER1");
+    assert.strictEqual(loaded?.adminDeviceId, "dev-bob");
+    assert.strictEqual(loaded?.participants.find((p) => p.deviceId === "dev-alice")?.role, "member");
+    assert.strictEqual(loaded?.participants.find((p) => p.deviceId === "dev-bob")?.role, "admin");
+
+    // Missing close returns deleted: false
+    assert.deepStrictEqual(await adapter.closeShareSession("MISSING"), {
+      deleted: false,
+      deletedPhotoKeys: [],
+    });
+
+    // Seed notes and photo blobs for both sessions
+    await adapter.applyNoteChanges(
+      sku,
+      [
+        {
+          id: "n-xfer",
+          sku,
+          teamNumber: "100A",
+          ruleCodes: ["G1"],
+          severity: "minor",
+          notes: "Delete me",
+          refereeName: "Bob",
+          deviceId: "dev-bob",
+          createdAt: 2000,
+          updatedAt: 2000,
+          isDeleted: false,
+          version: 0,
+        },
+      ],
+      "SQLXFER1"
+    );
+    await adapter.applyNoteChanges(
+      sku,
+      [
+        {
+          id: "n-keep",
+          sku,
+          teamNumber: "200B",
+          ruleCodes: ["G2"],
+          severity: "major",
+          notes: "Keep me",
+          refereeName: "Eve",
+          deviceId: "dev-eve",
+          createdAt: 2000,
+          updatedAt: 2000,
+          isDeleted: false,
+          version: 0,
+        },
+      ],
+      "SQLKEEP2"
+    );
+    await adapter.put("photos/SQLXFER1/p1.jpg", new Uint8Array([1, 2, 3]), "image/jpeg");
+    await adapter.savePhotoMeta({
+      id: "p1",
+      noteId: "n-xfer",
+      sku,
+      shareId: "SQLXFER1",
+      deviceId: "dev-bob",
+      mimeType: "image/jpeg",
+      sizeBytes: 3,
+      createdAt: 2000,
+      objectKey: "photos/SQLXFER1/p1.jpg",
+    });
+
+    // Rollback on COMMIT failure during closeShareSession
+    const db = (adapter as any).db;
+    const originalExec = db.exec.bind(db);
+    db.exec = (sql: string) => {
+      if (sql.includes("COMMIT")) {
+        throw new Error("Simulated close COMMIT failure");
+      }
+      return originalExec(sql);
+    };
+    await assert.rejects(() => adapter.closeShareSession("SQLXFER1"), {
+      message: "Simulated close COMMIT failure",
+    });
+    db.exec = originalExec;
+    assert.ok(await adapter.getShareSession("SQLXFER1"));
+    assert.strictEqual((await adapter.getNotesSince(sku, 0, "SQLXFER1")).length, 1);
+    assert.ok(await adapter.get("photos/SQLXFER1/p1.jpg"));
+
+    // Successful close deletes SQLXFER1 and its notes/photos while keeping SQLKEEP2 intact
+    const closed = await adapter.closeShareSession("SQLXFER1");
+    assert.strictEqual(closed.deleted, true);
+    assert.deepStrictEqual(closed.deletedPhotoKeys, ["photos/SQLXFER1/p1.jpg"]);
+    assert.strictEqual(await adapter.getShareSession("SQLXFER1"), null);
+    assert.strictEqual((await adapter.getNotesSince(sku, 0, "SQLXFER1")).length, 0);
+    assert.strictEqual(await adapter.get("photos/SQLXFER1/p1.jpg"), null);
+    assert.ok(await adapter.getShareSession("SQLKEEP2"));
+    assert.strictEqual((await adapter.getNotesSince(sku, 0, "SQLKEEP2")).length, 1);
+  });
 });

@@ -19,6 +19,16 @@ import {
 import { resolveServerName, SERVER_VERSION } from "./version.js";
 import { VexEventsProxyCache, type VexEventsCacheOptions } from "./vexevents-cache.js";
 import type { ShareEventNotifier } from "./realtime.js";
+import {
+  ADMIN_CANNOT_LEAVE_WITH_ACTIVE_PARTICIPANTS,
+  CANNOT_DEMOTE_LAST_ADMIN,
+  CANNOT_TRANSFER_ADMIN_TO_SELF,
+  isParticipantAdmin,
+  isSessionAdmin,
+  isValidShareParticipantRole,
+} from "./share-roles.js";
+
+export { isSessionAdmin };
 
 const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -785,8 +795,9 @@ export function createSyncApp(
 
     // If active share exists and user did not specify force, warn user
     if (activeShares.length > 0 && !body.force) {
-      const existing = activeShares[0];
-      if (existing.adminDeviceId !== body.adminDeviceId) {
+      const hostedByCaller = activeShares.find((s) => isSessionAdmin(s, body.adminDeviceId));
+      if (!hostedByCaller) {
+        const existing = activeShares[0];
         return c.json(
           {
             error: "SHARE_ALREADY_EXISTS",
@@ -801,10 +812,10 @@ export function createSyncApp(
           409
         );
       } else {
-        // Same admin already created a share, return existing session
+        // Same admin already hosts a share, return existing session
         return c.json({
           success: true,
-          session: withSessionExpiry(existing, sessionRetentionDays),
+          session: withSessionExpiry(hostedByCaller, sessionRetentionDays),
           isExisting: true,
         });
       }
@@ -936,7 +947,7 @@ export function createSyncApp(
       success: true,
       session: withSessionExpiry(session, sessionRetentionDays),
       isParticipant: Boolean(participant),
-      role: participant?.role,
+      role: participant ? (isParticipantAdmin(session, participant) ? "admin" : "member") : undefined,
     });
   });
 
@@ -977,7 +988,7 @@ export function createSyncApp(
     const updated = await storage.addParticipant(targetShareId, {
       deviceId: body.deviceId,
       refereeName: body.refereeName,
-      role: session.adminDeviceId === body.deviceId ? "admin" : "member",
+      role: isSessionAdmin(session, body.deviceId) ? "admin" : "member",
       joinedAt: Date.now(),
     });
 
@@ -1035,7 +1046,7 @@ export function createSyncApp(
         const active = await filterActiveShares(storage, photoStore, rawActive, sessionRetentionDays);
         const matchingSession = active.find(
           (s) =>
-            s.adminDeviceId === adminDeviceId &&
+            isSessionAdmin(s, adminDeviceId) &&
             (s.adminDeviceId === deviceId || s.participants.some((p) => p.deviceId === deviceId))
         );
         if (matchingSession) {
@@ -1071,7 +1082,7 @@ export function createSyncApp(
         return c.json({ error: "Share session does not match event SKU" }, 403);
       }
 
-      if (existing.adminDeviceId !== adminDeviceId) {
+      if (!isSessionAdmin(existing, adminDeviceId)) {
         return c.json({ error: "Only the session admin can rename other participants" }, 403);
       }
 
@@ -1184,7 +1195,7 @@ export function createSyncApp(
       );
     }
 
-    if (session.adminDeviceId !== adminDeviceId) {
+    if (!isSessionAdmin(session, adminDeviceId)) {
       return c.json({ error: "Only the session admin can update event settings" }, 403);
     }
 
@@ -1219,23 +1230,284 @@ export function createSyncApp(
     });
   });
 
+  // Admin promotes or demotes a participant between "admin" and "member"
+  app.post("/api/share/update-role", async (c) => {
+    const body = await c.req.json<{
+      shareId?: unknown;
+      adminDeviceId?: unknown;
+      targetDeviceId?: unknown;
+      role?: unknown;
+    }>();
+
+    const shareId = typeof body.shareId === "string" ? body.shareId.trim().toUpperCase() : "";
+    const adminDeviceId =
+      typeof body.adminDeviceId === "string" ? body.adminDeviceId.trim() : "";
+    const targetDeviceId =
+      typeof body.targetDeviceId === "string" ? body.targetDeviceId.trim() : "";
+
+    if (!shareId || !adminDeviceId || !targetDeviceId) {
+      return c.json(
+        { error: "Missing required fields: shareId, adminDeviceId, targetDeviceId, role" },
+        400
+      );
+    }
+
+    if (!isValidShareParticipantRole(body.role)) {
+      return c.json({ error: "Invalid role: must be 'admin' or 'member'" }, 400);
+    }
+
+    const storage = c.get("storage");
+    const photoStore = c.get("photoStore");
+    const sessionRetentionDays = resolveSessionRetentionDays(c.env?.SESSION_RETENTION_DAYS);
+    const session = await storage.getShareSession(shareId);
+
+    if (!session) {
+      return c.json({ error: "Share session not found", ended: true }, 404);
+    }
+
+    if (await expireSessionIfNeeded(storage, photoStore, session, sessionRetentionDays)) {
+      return c.json(
+        { error: "Share session has expired due to inactivity", expired: true, ended: true },
+        410
+      );
+    }
+
+    if (!isSessionAdmin(session, adminDeviceId)) {
+      return c.json({ error: "Only a session admin can update participant roles" }, 403);
+    }
+
+    if (!session.participants.some((p) => p.deviceId === targetDeviceId)) {
+      return c.json({ error: "Participant not found in share session" }, 404);
+    }
+
+    if (!storage.updateParticipantRole) {
+      return c.json(
+        { error: "Updating participant roles is not supported by this storage adapter" },
+        501
+      );
+    }
+
+    try {
+      const updated = await storage.updateParticipantRole(shareId, targetDeviceId, body.role);
+      if (!updated) {
+        return c.json({ error: "Participant not found in share session" }, 404);
+      }
+
+      await dispatchRealtime(c, () =>
+        shareEvents!.notify({
+          type: "session_updated",
+          shareId: updated.id,
+          sku: updated.sku,
+          timestamp: Date.now(),
+          actorDeviceId: adminDeviceId,
+          targetDeviceId,
+          action: "role_updated",
+        })
+      );
+
+      return c.json({
+        success: true,
+        session: withSessionExpiry(updated, sessionRetentionDays),
+      });
+    } catch (e: any) {
+      if (e?.message === CANNOT_DEMOTE_LAST_ADMIN) {
+        return c.json(
+          {
+            error: CANNOT_DEMOTE_LAST_ADMIN,
+            message:
+              "Cannot demote the last remaining admin in the share session. Promote another participant first.",
+          },
+          400
+        );
+      }
+      return c.json({ error: e?.message || "Failed to update participant role" }, 500);
+    }
+  });
+
+  // Atomically transfer admin role to another active participant (demoting caller to member)
+  app.post("/api/share/transfer-admin", async (c) => {
+    const body = await c.req.json<{
+      shareId?: unknown;
+      adminDeviceId?: unknown;
+      newAdminDeviceId?: unknown;
+    }>();
+
+    const shareId = typeof body.shareId === "string" ? body.shareId.trim().toUpperCase() : "";
+    const adminDeviceId =
+      typeof body.adminDeviceId === "string" ? body.adminDeviceId.trim() : "";
+    const newAdminDeviceId =
+      typeof body.newAdminDeviceId === "string" ? body.newAdminDeviceId.trim() : "";
+
+    if (!shareId || !adminDeviceId || !newAdminDeviceId) {
+      return c.json(
+        { error: "Missing required fields: shareId, adminDeviceId, newAdminDeviceId" },
+        400
+      );
+    }
+
+    if (newAdminDeviceId === adminDeviceId) {
+      return c.json(
+        {
+          error: CANNOT_TRANSFER_ADMIN_TO_SELF,
+          message: "Cannot transfer admin role to yourself",
+        },
+        400
+      );
+    }
+
+    const storage = c.get("storage");
+    const photoStore = c.get("photoStore");
+    const sessionRetentionDays = resolveSessionRetentionDays(c.env?.SESSION_RETENTION_DAYS);
+    const session = await storage.getShareSession(shareId);
+
+    if (!session) {
+      return c.json({ error: "Share session not found", ended: true }, 404);
+    }
+
+    if (await expireSessionIfNeeded(storage, photoStore, session, sessionRetentionDays)) {
+      return c.json(
+        { error: "Share session has expired due to inactivity", expired: true, ended: true },
+        410
+      );
+    }
+
+    if (!isSessionAdmin(session, adminDeviceId)) {
+      return c.json({ error: "Only a session admin can transfer admin ownership" }, 403);
+    }
+
+    if (!session.participants.some((p) => p.deviceId === newAdminDeviceId)) {
+      return c.json({ error: "Participant not found in share session" }, 404);
+    }
+
+    if (!storage.transferAdmin) {
+      return c.json(
+        { error: "Transferring admin ownership is not supported by this storage adapter" },
+        501
+      );
+    }
+
+    try {
+      const updated = await storage.transferAdmin(shareId, adminDeviceId, newAdminDeviceId);
+      if (!updated) {
+        return c.json({ error: "Participant not found in share session" }, 404);
+      }
+
+      await dispatchRealtime(c, () =>
+        shareEvents!.notify({
+          type: "session_updated",
+          shareId: updated.id,
+          sku: updated.sku,
+          timestamp: Date.now(),
+          actorDeviceId: adminDeviceId,
+          targetDeviceId: newAdminDeviceId,
+          action: "admin_transferred",
+        })
+      );
+
+      return c.json({
+        success: true,
+        session: withSessionExpiry(updated, sessionRetentionDays),
+      });
+    } catch (e: any) {
+      if (e?.message === CANNOT_TRANSFER_ADMIN_TO_SELF) {
+        return c.json(
+          {
+            error: CANNOT_TRANSFER_ADMIN_TO_SELF,
+            message: "Cannot transfer admin role to yourself",
+          },
+          400
+        );
+      }
+      return c.json({ error: e?.message || "Failed to transfer admin ownership" }, 500);
+    }
+  });
+
+  // Immediately close a share session and purge its notes, photo metadata, and photo blobs
+  app.post("/api/share/close", async (c) => {
+    const body = await c.req.json<{
+      shareId?: unknown;
+      adminDeviceId?: unknown;
+    }>();
+
+    const shareId = typeof body.shareId === "string" ? body.shareId.trim().toUpperCase() : "";
+    const adminDeviceId =
+      typeof body.adminDeviceId === "string" ? body.adminDeviceId.trim() : "";
+
+    if (!shareId || !adminDeviceId) {
+      return c.json({ error: "Missing required fields: shareId, adminDeviceId" }, 400);
+    }
+
+    const storage = c.get("storage");
+    const photoStore = c.get("photoStore");
+    const sessionRetentionDays = resolveSessionRetentionDays(c.env?.SESSION_RETENTION_DAYS);
+    const session = await storage.getShareSession(shareId);
+
+    if (!session) {
+      return c.json({ error: "Share session not found", ended: true }, 404);
+    }
+
+    if (await expireSessionIfNeeded(storage, photoStore, session, sessionRetentionDays)) {
+      return c.json(
+        { error: "Share session has expired due to inactivity", expired: true, ended: true },
+        410
+      );
+    }
+
+    if (!isSessionAdmin(session, adminDeviceId)) {
+      return c.json({ error: "Only a session admin can close the share session" }, 403);
+    }
+
+    if (!storage.closeShareSession) {
+      return c.json(
+        { error: "Closing share sessions is not supported by this storage adapter" },
+        501
+      );
+    }
+
+    try {
+      const result = await storage.closeShareSession(shareId);
+      if (result.deleted && result.deletedPhotoKeys.length > 0 && photoStore) {
+        try {
+          await photoStore.delete(result.deletedPhotoKeys);
+        } catch (photoErr) {
+          console.error("Failed to purge share photos from blob store:", photoErr);
+        }
+      }
+
+      await dispatchRealtime(c, () =>
+        shareEvents!.closeSession(session.id, "closed")
+      );
+
+      return c.json({
+        success: true,
+        deleted: result.deleted,
+        shareId: session.id,
+        purgedPhotos: result.deletedPhotoKeys.length,
+      });
+    } catch (e: any) {
+      return c.json({ error: e?.message || "Failed to close share session" }, 500);
+    }
+  });
+
   // Leave a share session
   app.post("/api/share/leave", async (c) => {
     const body = await c.req.json<{
-      shareId: string;
-      deviceId: string;
+      shareId?: unknown;
+      deviceId?: unknown;
     }>();
 
-    if (!body.shareId || !body.deviceId) {
+    const shareId = typeof body.shareId === "string" ? body.shareId.trim().toUpperCase() : "";
+    const deviceId = typeof body.deviceId === "string" ? body.deviceId.trim() : "";
+
+    if (!shareId || !deviceId) {
       return c.json({ error: "Missing required fields: shareId, deviceId" }, 400);
     }
 
     const storage = c.get("storage");
     const photoStore = c.get("photoStore");
     const sessionRetentionDays = resolveSessionRetentionDays(c.env?.SESSION_RETENTION_DAYS);
-    const normalizedShareId = body.shareId.trim().toUpperCase();
     try {
-      const existing = await storage.getShareSession(body.shareId);
+      const existing = await storage.getShareSession(shareId);
       if (existing && (await expireSessionIfNeeded(storage, photoStore, existing, sessionRetentionDays))) {
         return c.json({
           success: true,
@@ -1243,7 +1515,7 @@ export function createSyncApp(
           remainingCount: 0,
         });
       }
-      const result = await storage.removeParticipant(body.shareId, body.deviceId);
+      const result = await storage.removeParticipant(shareId, deviceId);
       if (result.deleted && result.deletedPhotoKeys?.length && photoStore) {
         try {
           await photoStore.delete(result.deletedPhotoKeys);
@@ -1253,22 +1525,22 @@ export function createSyncApp(
       }
       if (result.deleted) {
         await dispatchRealtime(c, () =>
-          shareEvents!.closeSession(normalizedShareId, "closed")
+          shareEvents!.closeSession(shareId, "closed")
         );
       } else {
         await dispatchRealtime(c, async () => {
           await shareEvents!.disconnectParticipant(
-            normalizedShareId,
-            body.deviceId,
+            shareId,
+            deviceId,
             "left"
           );
           await shareEvents!.notify({
             type: "session_updated",
-            shareId: result.session?.id ?? normalizedShareId,
+            shareId: result.session?.id ?? shareId,
             sku: result.session?.sku ?? existing?.sku,
             timestamp: Date.now(),
-            actorDeviceId: body.deviceId,
-            targetDeviceId: body.deviceId,
+            actorDeviceId: deviceId,
+            targetDeviceId: deviceId,
             action: "left",
           });
         });
@@ -1279,11 +1551,12 @@ export function createSyncApp(
         remainingCount: result.session ? result.session.participants.length : 0,
       });
     } catch (e: any) {
-      if (e?.message === "ADMIN_CANNOT_LEAVE_WITH_ACTIVE_PARTICIPANTS") {
+      if (e?.message === ADMIN_CANNOT_LEAVE_WITH_ACTIVE_PARTICIPANTS) {
         return c.json(
           {
-            error: "ADMIN_CANNOT_LEAVE_WITH_ACTIVE_PARTICIPANTS",
-            message: "The admin cannot leave while other referees are still in the session. Remove all participants first.",
+            error: ADMIN_CANNOT_LEAVE_WITH_ACTIVE_PARTICIPANTS,
+            message:
+              "The last remaining admin cannot leave while other referees are still in the session. Promote another admin or remove all participants first.",
           },
           400
         );
@@ -1295,19 +1568,25 @@ export function createSyncApp(
   // Admin removes/kicks a participant from the share session
   app.post("/api/share/remove-participant", async (c) => {
     const body = await c.req.json<{
-      shareId: string;
-      adminDeviceId: string;
-      targetDeviceId: string;
+      shareId?: unknown;
+      adminDeviceId?: unknown;
+      targetDeviceId?: unknown;
     }>();
 
-    if (!body.shareId || !body.adminDeviceId || !body.targetDeviceId) {
+    const shareId = typeof body.shareId === "string" ? body.shareId.trim().toUpperCase() : "";
+    const adminDeviceId =
+      typeof body.adminDeviceId === "string" ? body.adminDeviceId.trim() : "";
+    const targetDeviceId =
+      typeof body.targetDeviceId === "string" ? body.targetDeviceId.trim() : "";
+
+    if (!shareId || !adminDeviceId || !targetDeviceId) {
       return c.json({ error: "Missing required fields: shareId, adminDeviceId, targetDeviceId" }, 400);
     }
 
     const storage = c.get("storage");
     const photoStore = c.get("photoStore");
     const sessionRetentionDays = resolveSessionRetentionDays(c.env?.SESSION_RETENTION_DAYS);
-    const session = await storage.getShareSession(body.shareId);
+    const session = await storage.getShareSession(shareId);
 
     if (!session) {
       return c.json({ error: "Share session not found" }, 404);
@@ -1320,20 +1599,20 @@ export function createSyncApp(
       );
     }
 
-    if (session.adminDeviceId !== body.adminDeviceId) {
+    if (!isSessionAdmin(session, adminDeviceId)) {
       return c.json({ error: "Only the session admin can remove participants" }, 403);
     }
 
-    if (body.targetDeviceId === session.adminDeviceId) {
+    if (targetDeviceId === adminDeviceId) {
       return c.json({ error: "Admin cannot remove themselves via this endpoint. Use leave endpoint." }, 400);
     }
 
     try {
-      const result = await storage.removeParticipant(body.shareId, body.targetDeviceId);
+      const result = await storage.removeParticipant(shareId, targetDeviceId);
       await dispatchRealtime(c, async () => {
         await shareEvents!.disconnectParticipant(
           session.id,
-          body.targetDeviceId,
+          targetDeviceId,
           "removed"
         );
         await shareEvents!.notify({
@@ -1341,8 +1620,8 @@ export function createSyncApp(
           shareId: session.id,
           sku: session.sku,
           timestamp: Date.now(),
-          actorDeviceId: body.adminDeviceId,
-          targetDeviceId: body.targetDeviceId,
+          actorDeviceId: adminDeviceId,
+          targetDeviceId,
           action: "removed",
         });
       });
@@ -1351,6 +1630,16 @@ export function createSyncApp(
         session: result.session ? withSessionExpiry(result.session, sessionRetentionDays) : null,
       });
     } catch (e: any) {
+      if (e?.message === ADMIN_CANNOT_LEAVE_WITH_ACTIVE_PARTICIPANTS) {
+        return c.json(
+          {
+            error: ADMIN_CANNOT_LEAVE_WITH_ACTIVE_PARTICIPANTS,
+            message:
+              "Cannot remove the last remaining admin while other referees are still in the session. Promote another admin or remove all participants first.",
+          },
+          400
+        );
+      }
       return c.json({ error: e?.message || "Failed to remove participant" }, 500);
     }
   });

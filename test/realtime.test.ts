@@ -546,8 +546,68 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
       assert.strictEqual(aliceSettings.data.action, "settings_updated");
       assert.strictEqual((await bob.nextEvent()).data.action, "settings_updated");
 
+      // Update role -> session_updated (role_updated)
+      const roleRes = await app.request("/api/share/update-role", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          shareId: shareA,
+          adminDeviceId: "dev-alice",
+          targetDeviceId: "dev-bob",
+          role: "admin",
+        }),
+      });
+      assert.strictEqual(roleRes.status, 200);
+      const aliceRole = await alice.nextEvent();
+      assert.strictEqual(aliceRole.event, "session_updated");
+      assert.strictEqual(aliceRole.data.action, "role_updated");
+      assert.strictEqual(aliceRole.data.actorDeviceId, "dev-alice");
+      assert.strictEqual(aliceRole.data.targetDeviceId, "dev-bob");
+      const bobRole = await bob.nextEvent();
+      assert.strictEqual(bobRole.event, "session_updated");
+      assert.strictEqual(bobRole.data.action, "role_updated");
+      assert.strictEqual(bobRole.data.targetDeviceId, "dev-bob");
+
+      // Transfer admin -> session_updated (admin_transferred)
+      const transferRes = await app.request("/api/share/transfer-admin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          shareId: shareA,
+          adminDeviceId: "dev-alice",
+          newAdminDeviceId: "dev-bob",
+        }),
+      });
+      assert.strictEqual(transferRes.status, 200);
+      const aliceTransfer = await alice.nextEvent();
+      assert.strictEqual(aliceTransfer.event, "session_updated");
+      assert.strictEqual(aliceTransfer.data.action, "admin_transferred");
+      assert.strictEqual(aliceTransfer.data.actorDeviceId, "dev-alice");
+      assert.strictEqual(aliceTransfer.data.targetDeviceId, "dev-bob");
+      const bobTransfer = await bob.nextEvent();
+      assert.strictEqual(bobTransfer.event, "session_updated");
+      assert.strictEqual(bobTransfer.data.action, "admin_transferred");
+      assert.strictEqual(bobTransfer.data.targetDeviceId, "dev-bob");
+
       // Verify Carol (session B) received none of session A's events
       await assert.rejects(() => carol.nextEvent(80), /Timed out/);
+
+      // Admin closes session A -> Alice & Bob receive session_closed and disconnect; Carol remains connected
+      const closeRes = await app.request("/api/share/close", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          shareId: shareA,
+          adminDeviceId: "dev-bob",
+        }),
+      });
+      assert.strictEqual(closeRes.status, 200);
+      assert.strictEqual((await alice.nextEvent()).event, "session_closed");
+      assert.strictEqual((await bob.nextEvent()).event, "session_closed");
+      await alice.waitForClose();
+      await bob.waitForClose();
+      assert.strictEqual(hub.getSubscriberCount(shareA), 0);
+      assert.strictEqual(hub.getSubscriberCount(shareB), 1);
     } finally {
       await alice.cancel();
       await bob.cancel();

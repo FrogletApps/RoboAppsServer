@@ -14,6 +14,8 @@ export type ShareEventAction =
   | "left"
   | "removed"
   | "renamed"
+  | "role_updated"
+  | "admin_transferred"
   | "settings_updated";
 
 export interface ShareRealtimeEvent {

@@ -1,6 +1,17 @@
 import { describe, it } from "node:test";
 import assert from "node:assert";
-import { createSyncApp, purgeExpiredSessions, resolveSessionRetentionDays } from "../src/core/app.js";
+import {
+  createSyncApp,
+  isSessionAdmin,
+  purgeExpiredSessions,
+  resolveSessionRetentionDays,
+} from "../src/core/app.js";
+import {
+  applyAdminTransfer,
+  applyParticipantRoleUpdate,
+  computeParticipantRemoval,
+  isParticipantAdmin,
+} from "../src/core/share-roles.js";
 import { LocalSqliteAdapter } from "../src/adapters/local-sqlite.js";
 import {
   DEFAULT_SESSION_RETENTION_DAYS,
@@ -8,6 +19,7 @@ import {
   type ShareSessionRecord,
   type ShareSessionSettingsUpdate,
   type ShareParticipant,
+  type ShareParticipantRole,
   type IncidentNoteRecord,
   type EventRecord,
 } from "../src/core/types.js";
@@ -57,9 +69,14 @@ class MockShareStorageAdapter implements StorageAdapter {
       if (oldName && newName && oldName !== newName && !previousNames.includes(oldName)) {
         previousNames.push(oldName);
       }
+      const preservedRole: ShareParticipantRole =
+        isParticipantAdmin(s, existing) || participant.role === "admin"
+          ? "admin"
+          : "member";
       s.participants[existingIdx] = {
         ...existing,
         refereeName: newName,
+        role: preservedRole,
         previousNames,
         joinedAt: participant.joinedAt,
       };
@@ -126,22 +143,58 @@ class MockShareStorageAdapter implements StorageAdapter {
     }
     return updatedSessions;
   }
+  async updateParticipantRole(
+    shareId: string,
+    targetDeviceId: string,
+    role: ShareParticipantRole
+  ): Promise<ShareSessionRecord | null> {
+    const idx = this.shareSessions.findIndex((sess) => sess.id === shareId);
+    if (idx < 0) return null;
+    const updated = applyParticipantRoleUpdate(this.shareSessions[idx], targetDeviceId, role);
+    if (!updated) return null;
+    this.shareSessions[idx] = updated;
+    return updated;
+  }
+  async transferAdmin(
+    shareId: string,
+    currentAdminDeviceId: string,
+    newAdminDeviceId: string
+  ): Promise<ShareSessionRecord | null> {
+    const idx = this.shareSessions.findIndex((sess) => sess.id === shareId);
+    if (idx < 0) return null;
+    const updated = applyAdminTransfer(
+      this.shareSessions[idx],
+      currentAdminDeviceId,
+      newAdminDeviceId
+    );
+    if (!updated) return null;
+    this.shareSessions[idx] = updated;
+    return updated;
+  }
+  async closeShareSession(
+    shareId: string
+  ): Promise<{ deleted: boolean; deletedPhotoKeys: string[] }> {
+    const s = await this.getShareSession(shareId);
+    if (!s) return { deleted: false, deletedPhotoKeys: [] };
+    this.shareSessions = this.shareSessions.filter((sess) => sess.id !== shareId);
+    this.notes = this.notes.filter((n) => n.shareId !== shareId && n.sku !== s.sku);
+    return { deleted: true, deletedPhotoKeys: [] };
+  }
   async removeParticipant(
     shareId: string,
     deviceId: string
   ): Promise<{ session: ShareSessionRecord | null; deleted: boolean }> {
-    const s = await this.getShareSession(shareId);
-    if (!s) return { session: null, deleted: false };
-    if (s.adminDeviceId === deviceId && s.participants.length > 1) {
-      throw new Error("ADMIN_CANNOT_LEAVE_WITH_ACTIVE_PARTICIPANTS");
-    }
-    s.participants = s.participants.filter((p) => p.deviceId !== deviceId);
-    if (s.participants.length === 0) {
+    const idx = this.shareSessions.findIndex((sess) => sess.id === shareId);
+    if (idx < 0) return { session: null, deleted: false };
+    const s = this.shareSessions[idx];
+    const removal = computeParticipantRemoval(s, deviceId);
+    if (removal.deleted) {
       this.shareSessions = this.shareSessions.filter((sess) => sess.id !== shareId);
       this.notes = this.notes.filter((n) => n.sku !== s.sku);
       return { session: null, deleted: true };
     }
-    return { session: s, deleted: false };
+    this.shareSessions[idx] = removal.session;
+    return { session: removal.session, deleted: false };
   }
   async updateShareSettings(
     shareId: string,
@@ -1284,5 +1337,1018 @@ describe("Secure Share Server Endpoints", () => {
     const expiredJson = await expiredRes.json();
     assert.strictEqual(expiredJson.expired, true);
     assert.strictEqual(expiredJson.ended, true);
+  });
+
+  it("isSessionAdmin evaluates participant roles with legacy adminDeviceId fallback", () => {
+    const session: ShareSessionRecord = {
+      id: "ROLES1",
+      sku: "RE-VRC-26-1234",
+      adminDeviceId: "dev-primary",
+      adminRefereeName: "Alice",
+      createdAt: 1000,
+      updatedAt: 1000,
+      participants: [
+        { deviceId: "dev-primary", refereeName: "Alice", role: "admin", joinedAt: 1000 },
+        { deviceId: "dev-co", refereeName: "Bob", role: "admin", joinedAt: 1010 },
+        { deviceId: "dev-member", refereeName: "Carol", role: "member", joinedAt: 1020 },
+      ],
+    };
+
+    assert.strictEqual(isSessionAdmin(session, "dev-primary"), true);
+    assert.strictEqual(isSessionAdmin(session, " dev-co "), true);
+    assert.strictEqual(isSessionAdmin(session, "dev-member"), false);
+    assert.strictEqual(isSessionAdmin(session, "dev-outsider"), false);
+    assert.strictEqual(isSessionAdmin(session, "   "), false);
+
+    // Explicitly demoted participant matching stale adminDeviceId is not admin
+    const demotedPrimary: ShareSessionRecord = {
+      ...session,
+      participants: [
+        { deviceId: "dev-primary", refereeName: "Alice", role: "member", joinedAt: 1000 },
+        { deviceId: "dev-co", refereeName: "Bob", role: "admin", joinedAt: 1010 },
+      ],
+    };
+    assert.strictEqual(isSessionAdmin(demotedPrimary, "dev-primary"), false);
+    assert.strictEqual(isSessionAdmin(demotedPrimary, "dev-co"), true);
+
+    // Legacy participant missing role falls back to adminDeviceId
+    const legacySession = {
+      adminDeviceId: "dev-legacy-admin",
+      participants: [
+        { deviceId: "dev-legacy-admin", refereeName: "Legacy Host", joinedAt: 1000 },
+        { deviceId: "dev-legacy-member", refereeName: "Legacy Member", joinedAt: 1010 },
+      ] as ShareParticipant[],
+    };
+    assert.strictEqual(isSessionAdmin(legacySession, "dev-legacy-admin"), true);
+    assert.strictEqual(isSessionAdmin(legacySession, "dev-legacy-member"), false);
+
+    // Legacy session where adminDeviceId is not listed in participants
+    const emptyParticipantsSession: ShareSessionRecord = {
+      ...session,
+      participants: [],
+    };
+    assert.strictEqual(isSessionAdmin(emptyParticipantsSession, "dev-primary"), true);
+    assert.strictEqual(isSessionAdmin(emptyParticipantsSession, "dev-outsider"), false);
+  });
+
+  it("POST /api/share/update-role validates inputs, enforces admin permissions, prevents demoting last admin, and rolls over primary admin", async () => {
+    const storage = new MockShareStorageAdapter();
+    const app = createSyncApp(storage);
+
+    const createRes = await app.request("/api/share/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sku: "RE-VRC-26-MULTI",
+        adminDeviceId: "dev-alice",
+        adminRefereeName: "Alice",
+      }),
+    });
+    const { session } = await createRes.json();
+
+    await app.request("/api/share/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        deviceId: "dev-bob",
+        refereeName: "Bob",
+      }),
+    });
+    await app.request("/api/share/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        deviceId: "dev-carol",
+        refereeName: "Carol",
+      }),
+    });
+
+    // Ensure deterministic joinedAt ordering: Alice < Bob < Carol
+    const seeded = await storage.getShareSession(session.id);
+    assert.ok(seeded);
+    const prevUpdatedAt = Date.now() - 5000;
+    seeded.participants[0].joinedAt = prevUpdatedAt - 2000;
+    seeded.participants[1].joinedAt = prevUpdatedAt - 1000;
+    seeded.participants[2].joinedAt = prevUpdatedAt;
+    seeded.updatedAt = prevUpdatedAt;
+
+    // Missing required fields -> 400
+    assert.strictEqual(
+      (
+        await app.request("/api/share/update-role", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            shareId: session.id,
+            adminDeviceId: "dev-alice",
+            role: "admin",
+          }),
+        })
+      ).status,
+      400
+    );
+
+    // Invalid role -> 400
+    assert.strictEqual(
+      (
+        await app.request("/api/share/update-role", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            shareId: session.id,
+            adminDeviceId: "dev-alice",
+            targetDeviceId: "dev-bob",
+            role: "superadmin",
+          }),
+        })
+      ).status,
+      400
+    );
+
+    // Unknown shareId -> 404
+    assert.strictEqual(
+      (
+        await app.request("/api/share/update-role", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            shareId: "NOPE99",
+            adminDeviceId: "dev-alice",
+            targetDeviceId: "dev-bob",
+            role: "admin",
+          }),
+        })
+      ).status,
+      404
+    );
+
+    // Non-admin caller -> 403
+    assert.strictEqual(
+      (
+        await app.request("/api/share/update-role", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            shareId: session.id,
+            adminDeviceId: "dev-bob",
+            targetDeviceId: "dev-bob",
+            role: "admin",
+          }),
+        })
+      ).status,
+      403
+    );
+
+    // Unknown target participant -> 404
+    assert.strictEqual(
+      (
+        await app.request("/api/share/update-role", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            shareId: session.id,
+            adminDeviceId: "dev-alice",
+            targetDeviceId: "dev-ghost",
+            role: "admin",
+          }),
+        })
+      ).status,
+      404
+    );
+
+    // Demoting last remaining admin -> 400 CANNOT_DEMOTE_LAST_ADMIN
+    const lastAdminRes = await app.request("/api/share/update-role", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        adminDeviceId: "dev-alice",
+        targetDeviceId: "dev-alice",
+        role: "member",
+      }),
+    });
+    assert.strictEqual(lastAdminRes.status, 400);
+    assert.strictEqual((await lastAdminRes.json()).error, "CANNOT_DEMOTE_LAST_ADMIN");
+
+    // Promote Carol first, then Bob (Carol has later joinedAt=3000 than Bob=2000)
+    const promoteCarolRes = await app.request("/api/share/update-role", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id.toLowerCase(),
+        adminDeviceId: "dev-alice",
+        targetDeviceId: "dev-carol",
+        role: "admin",
+      }),
+    });
+    assert.strictEqual(promoteCarolRes.status, 200);
+    const promoteCarolJson = await promoteCarolRes.json();
+    assert.strictEqual(promoteCarolJson.success, true);
+    assert.ok(promoteCarolJson.session.updatedAt > prevUpdatedAt);
+    assert.strictEqual(promoteCarolJson.session.adminDeviceId, "dev-alice");
+    assert.strictEqual(
+      promoteCarolJson.session.participants.find((p: ShareParticipant) => p.deviceId === "dev-carol").role,
+      "admin"
+    );
+
+    const promoteBobRes = await app.request("/api/share/update-role", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        adminDeviceId: "dev-carol",
+        targetDeviceId: "dev-bob",
+        role: "admin",
+      }),
+    });
+    assert.strictEqual(promoteBobRes.status, 200);
+
+    // Primary admin Alice steps down (self-demotes) -> adminDeviceId rolls over to earliest remaining admin (Bob)
+    const demoteSelfRes = await app.request("/api/share/update-role", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        adminDeviceId: "dev-alice",
+        targetDeviceId: "dev-alice",
+        role: "member",
+      }),
+    });
+    assert.strictEqual(demoteSelfRes.status, 200);
+    const demoteSelfJson = await demoteSelfRes.json();
+    assert.strictEqual(demoteSelfJson.session.adminDeviceId, "dev-bob");
+    assert.strictEqual(demoteSelfJson.session.adminRefereeName, "Bob");
+    assert.strictEqual(
+      demoteSelfJson.session.participants.find((p: ShareParticipant) => p.deviceId === "dev-alice").role,
+      "member"
+    );
+
+    // /api/share/check reflects the new primary admin name
+    const checkJson = await (await app.request("/api/share/check?sku=RE-VRC-26-MULTI")).json();
+    assert.strictEqual(checkJson.activeShares[0].adminRefereeName, "Bob");
+
+    // Demoted Alice can no longer change roles -> 403
+    const aliceDemotedRes = await app.request("/api/share/update-role", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        adminDeviceId: "dev-alice",
+        targetDeviceId: "dev-carol",
+        role: "member",
+      }),
+    });
+    assert.strictEqual(aliceDemotedRes.status, 403);
+
+    // Carol demotes Bob -> rolls over to Carol
+    const demoteBobRes = await app.request("/api/share/update-role", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        adminDeviceId: "dev-carol",
+        targetDeviceId: "dev-bob",
+        role: "member",
+      }),
+    });
+    assert.strictEqual(demoteBobRes.status, 200);
+    assert.strictEqual((await demoteBobRes.json()).session.adminDeviceId, "dev-carol");
+
+    // Expired session -> 410
+    const current = await storage.getShareSession(session.id);
+    assert.ok(current);
+    current.updatedAt = Date.now() - 31 * 24 * 60 * 60 * 1000;
+    const expiredRes = await app.request("/api/share/update-role", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        adminDeviceId: "dev-carol",
+        targetDeviceId: "dev-bob",
+        role: "admin",
+      }),
+    });
+    assert.strictEqual(expiredRes.status, 410);
+    const expiredJson = await expiredRes.json();
+    assert.strictEqual(expiredJson.expired, true);
+    assert.strictEqual(expiredJson.ended, true);
+  });
+
+  it("grants promoted admins full admin capabilities, revokes them on demotion, and preserves admin role on rejoin", async () => {
+    const storage = new MockShareStorageAdapter();
+    const app = createSyncApp(storage);
+
+    const createRes = await app.request("/api/share/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sku: "RE-VRC-26-CAP",
+        adminDeviceId: "dev-alice",
+        adminRefereeName: "Alice",
+      }),
+    });
+    const { session } = await createRes.json();
+
+    await app.request("/api/share/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        deviceId: "dev-bob",
+        refereeName: "Bob",
+      }),
+    });
+    await app.request("/api/share/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        deviceId: "dev-carol",
+        refereeName: "Carol",
+      }),
+    });
+
+    // Promote Bob to admin
+    const promoteRes = await app.request("/api/share/update-role", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        adminDeviceId: "dev-alice",
+        targetDeviceId: "dev-bob",
+        role: "admin",
+      }),
+    });
+    assert.strictEqual(promoteRes.status, 200);
+
+    // Promoted Bob rejoins with a new name -> preserves admin role
+    const rejoinRes = await app.request("/api/share/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        deviceId: "dev-bob",
+        refereeName: "Bob Co-Head",
+      }),
+    });
+    assert.strictEqual(rejoinRes.status, 200);
+    const rejoinJson = await rejoinRes.json();
+    const bobAfterRejoin = rejoinJson.session.participants.find(
+      (p: ShareParticipant) => p.deviceId === "dev-bob"
+    );
+    assert.strictEqual(bobAfterRejoin.role, "admin");
+    assert.strictEqual(bobAfterRejoin.refereeName, "Bob Co-Head");
+
+    // Promoted Bob calls /api/share/create for same SKU -> returns existing session (isExisting: true)
+    const bobCreateRes = await app.request("/api/share/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sku: "RE-VRC-26-CAP",
+        adminDeviceId: "dev-bob",
+        adminRefereeName: "Bob Co-Head",
+      }),
+    });
+    assert.strictEqual(bobCreateRes.status, 200);
+    assert.strictEqual((await bobCreateRes.json()).isExisting, true);
+
+    // Promoted Bob can rename Carol by shareId and by sku
+    const renameByShareRes = await app.request("/api/share/update-name", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        adminDeviceId: "dev-bob",
+        deviceId: "dev-carol",
+        refereeName: "Carol Renamed",
+      }),
+    });
+    assert.strictEqual(renameByShareRes.status, 200);
+
+    const renameBySkuRes = await app.request("/api/share/update-name", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sku: "RE-VRC-26-CAP",
+        adminDeviceId: "dev-bob",
+        deviceId: "dev-carol",
+        refereeName: "Carol Final",
+      }),
+    });
+    assert.strictEqual(renameBySkuRes.status, 200);
+
+    // Promoted Bob can update settings
+    const settingsRes = await app.request("/api/share/update-settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        adminDeviceId: "dev-bob",
+        escalateToDqThreshold: 6,
+      }),
+    });
+    assert.strictEqual(settingsRes.status, 200);
+    assert.strictEqual((await settingsRes.json()).session.escalateToDqThreshold, 6);
+
+    // Promoted Bob cannot remove himself via remove-participant -> 400
+    const selfKickRes = await app.request("/api/share/remove-participant", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        adminDeviceId: "dev-bob",
+        targetDeviceId: "dev-bob",
+      }),
+    });
+    assert.strictEqual(selfKickRes.status, 400);
+
+    // Promoted Bob can remove member Carol
+    const kickCarolRes = await app.request("/api/share/remove-participant", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        adminDeviceId: "dev-bob",
+        targetDeviceId: "dev-carol",
+      }),
+    });
+    assert.strictEqual(kickCarolRes.status, 200);
+
+    // Promoted Bob can remove original primary admin Alice -> rolls over primary admin to Bob
+    const kickAliceRes = await app.request("/api/share/remove-participant", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        adminDeviceId: "dev-bob",
+        targetDeviceId: "dev-alice",
+      }),
+    });
+    assert.strictEqual(kickAliceRes.status, 200);
+    const kickAliceJson = await kickAliceRes.json();
+    assert.strictEqual(kickAliceJson.session.adminDeviceId, "dev-bob");
+    assert.strictEqual(kickAliceJson.session.adminRefereeName, "Bob Co-Head");
+
+    // Re-add Alice as member and verify demoted/member privileges are denied (403 / 409)
+    await app.request("/api/share/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        deviceId: "dev-alice",
+        refereeName: "Alice Returning",
+      }),
+    });
+    assert.strictEqual(
+      (
+        await app.request("/api/share/create", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            sku: "RE-VRC-26-CAP",
+            adminDeviceId: "dev-alice",
+            adminRefereeName: "Alice Returning",
+          }),
+        })
+      ).status,
+      409
+    );
+    assert.strictEqual(
+      (
+        await app.request("/api/share/update-settings", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            shareId: session.id,
+            adminDeviceId: "dev-alice",
+            escalateToDqThreshold: 3,
+          }),
+        })
+      ).status,
+      403
+    );
+    assert.strictEqual(
+      (
+        await app.request("/api/share/update-name", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            shareId: session.id,
+            adminDeviceId: "dev-alice",
+            deviceId: "dev-bob",
+            refereeName: "Blocked",
+          }),
+        })
+      ).status,
+      403
+    );
+    assert.strictEqual(
+      (
+        await app.request("/api/share/remove-participant", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            shareId: session.id,
+            adminDeviceId: "dev-alice",
+            targetDeviceId: "dev-bob",
+          }),
+        })
+      ).status,
+      403
+    );
+  });
+
+  it("POST /api/share/leave allows an admin to leave when another admin remains and rolls over primary admin", async () => {
+    const storage = new MockShareStorageAdapter();
+    const app = createSyncApp(storage);
+
+    const createRes = await app.request("/api/share/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sku: "RE-VRC-26-LEAVE",
+        adminDeviceId: "dev-alice",
+        adminRefereeName: "Alice",
+      }),
+    });
+    const { session } = await createRes.json();
+
+    await app.request("/api/share/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ shareId: session.id, deviceId: "dev-bob", refereeName: "Bob" }),
+    });
+    await app.request("/api/share/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ shareId: session.id, deviceId: "dev-carol", refereeName: "Carol" }),
+    });
+    await app.request("/api/share/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ shareId: session.id, deviceId: "dev-dave", refereeName: "Dave" }),
+    });
+
+    const seeded = await storage.getShareSession(session.id);
+    assert.ok(seeded);
+    seeded.participants[0].joinedAt = 1000; // Alice
+    seeded.participants[1].joinedAt = 2000; // Bob (member)
+    seeded.participants[2].joinedAt = 3000; // Carol (will be promoted)
+    seeded.participants[3].joinedAt = 4000; // Dave (will be promoted)
+
+    await app.request("/api/share/update-role", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        adminDeviceId: "dev-alice",
+        targetDeviceId: "dev-dave",
+        role: "admin",
+      }),
+    });
+    await app.request("/api/share/update-role", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        adminDeviceId: "dev-alice",
+        targetDeviceId: "dev-carol",
+        role: "admin",
+      }),
+    });
+
+    // Primary admin Alice leaves -> succeeds, rolls over to earliest remaining admin (Carol)
+    const aliceLeaveRes = await app.request("/api/share/leave", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ shareId: session.id.toLowerCase(), deviceId: " dev-alice " }),
+    });
+    assert.strictEqual(aliceLeaveRes.status, 200);
+    const aliceLeaveJson = await aliceLeaveRes.json();
+    assert.strictEqual(aliceLeaveJson.deleted, false);
+    assert.strictEqual(aliceLeaveJson.remainingCount, 3);
+    assert.strictEqual((await storage.getShareSession(session.id))?.adminDeviceId, "dev-carol");
+    assert.strictEqual((await storage.getShareSession(session.id))?.adminRefereeName, "Carol");
+
+    // Secondary admin Dave leaves -> succeeds, primary admin remains Carol
+    const daveLeaveRes = await app.request("/api/share/leave", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ shareId: session.id, deviceId: "dev-dave" }),
+    });
+    assert.strictEqual(daveLeaveRes.status, 200);
+    assert.strictEqual((await storage.getShareSession(session.id))?.adminDeviceId, "dev-carol");
+
+    // Now Carol is the last remaining admin while member Bob is still connected -> blocked
+    const carolLeaveRes = await app.request("/api/share/leave", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ shareId: session.id, deviceId: "dev-carol" }),
+    });
+    assert.strictEqual(carolLeaveRes.status, 400);
+    const carolLeaveJson = await carolLeaveRes.json();
+    assert.strictEqual(carolLeaveJson.error, "ADMIN_CANNOT_LEAVE_WITH_ACTIVE_PARTICIPANTS");
+  });
+
+  it("POST /api/share/transfer-admin atomically transfers admin role, handles multi-admin semantics, and lets old admin leave", async () => {
+    const storage = new MockShareStorageAdapter();
+    const app = createSyncApp(storage);
+
+    const createRes = await app.request("/api/share/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sku: "RE-VRC-26-XFER",
+        adminDeviceId: "dev-alice",
+        adminRefereeName: "Alice",
+      }),
+    });
+    const { session } = await createRes.json();
+
+    await app.request("/api/share/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ shareId: session.id, deviceId: "dev-bob", refereeName: "Bob" }),
+    });
+    await app.request("/api/share/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ shareId: session.id, deviceId: "dev-carol", refereeName: "Carol" }),
+    });
+
+    // Missing fields -> 400
+    assert.strictEqual(
+      (
+        await app.request("/api/share/transfer-admin", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ shareId: session.id, adminDeviceId: "dev-alice" }),
+        })
+      ).status,
+      400
+    );
+
+    // Self transfer -> 400 CANNOT_TRANSFER_ADMIN_TO_SELF
+    const selfRes = await app.request("/api/share/transfer-admin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        adminDeviceId: "dev-alice",
+        newAdminDeviceId: "dev-alice",
+      }),
+    });
+    assert.strictEqual(selfRes.status, 400);
+    assert.strictEqual((await selfRes.json()).error, "CANNOT_TRANSFER_ADMIN_TO_SELF");
+
+    // Missing session -> 404
+    assert.strictEqual(
+      (
+        await app.request("/api/share/transfer-admin", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            shareId: "NOPE99",
+            adminDeviceId: "dev-alice",
+            newAdminDeviceId: "dev-bob",
+          }),
+        })
+      ).status,
+      404
+    );
+
+    // Non-admin caller -> 403
+    assert.strictEqual(
+      (
+        await app.request("/api/share/transfer-admin", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            shareId: session.id,
+            adminDeviceId: "dev-bob",
+            newAdminDeviceId: "dev-carol",
+          }),
+        })
+      ).status,
+      403
+    );
+
+    // Target not in session -> 404
+    assert.strictEqual(
+      (
+        await app.request("/api/share/transfer-admin", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            shareId: session.id,
+            adminDeviceId: "dev-alice",
+            newAdminDeviceId: "dev-ghost",
+          }),
+        })
+      ).status,
+      404
+    );
+
+    // Promote Carol as co-admin first
+    await app.request("/api/share/update-role", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        adminDeviceId: "dev-alice",
+        targetDeviceId: "dev-carol",
+        role: "admin",
+      }),
+    });
+
+    // Primary Alice transfers to member Bob -> Bob becomes primary admin, Alice becomes member, Carol stays admin
+    const xferRes = await app.request("/api/share/transfer-admin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id.toLowerCase(),
+        adminDeviceId: "dev-alice",
+        newAdminDeviceId: "dev-bob",
+      }),
+    });
+    assert.strictEqual(xferRes.status, 200);
+    const xferJson = await xferRes.json();
+    assert.strictEqual(xferJson.success, true);
+    assert.strictEqual(xferJson.session.adminDeviceId, "dev-bob");
+    assert.strictEqual(xferJson.session.adminRefereeName, "Bob");
+    assert.strictEqual(
+      xferJson.session.participants.find((p: ShareParticipant) => p.deviceId === "dev-bob").role,
+      "admin"
+    );
+    assert.strictEqual(
+      xferJson.session.participants.find((p: ShareParticipant) => p.deviceId === "dev-alice").role,
+      "member"
+    );
+    assert.strictEqual(
+      xferJson.session.participants.find((p: ShareParticipant) => p.deviceId === "dev-carol").role,
+      "admin"
+    );
+
+    // Secondary admin Carol transfers to member Alice -> Alice becomes admin, Carol becomes member, primary stays Bob
+    const xfer2Res = await app.request("/api/share/transfer-admin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        adminDeviceId: "dev-carol",
+        newAdminDeviceId: "dev-alice",
+      }),
+    });
+    assert.strictEqual(xfer2Res.status, 200);
+    const xfer2Json = await xfer2Res.json();
+    assert.strictEqual(xfer2Json.session.adminDeviceId, "dev-bob");
+    assert.strictEqual(
+      xfer2Json.session.participants.find((p: ShareParticipant) => p.deviceId === "dev-carol").role,
+      "member"
+    );
+    assert.strictEqual(
+      xfer2Json.session.participants.find((p: ShareParticipant) => p.deviceId === "dev-alice").role,
+      "admin"
+    );
+
+    // Former admin Carol receives 403 on admin endpoints and can now leave cleanly
+    assert.strictEqual(
+      (
+        await app.request("/api/share/update-settings", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            shareId: session.id,
+            adminDeviceId: "dev-carol",
+            escalateToDqThreshold: 5,
+          }),
+        })
+      ).status,
+      403
+    );
+    const carolLeaveRes = await app.request("/api/share/leave", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ shareId: session.id, deviceId: "dev-carol" }),
+    });
+    assert.strictEqual(carolLeaveRes.status, 200);
+    assert.strictEqual((await carolLeaveRes.json()).deleted, false);
+
+    // Alice transfers back to no one? No, verify expired session returns 410
+    const current = await storage.getShareSession(session.id);
+    assert.ok(current);
+    current.updatedAt = Date.now() - 31 * 24 * 60 * 60 * 1000;
+    const expiredRes = await app.request("/api/share/transfer-admin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        adminDeviceId: "dev-bob",
+        newAdminDeviceId: "dev-alice",
+      }),
+    });
+    assert.strictEqual(expiredRes.status, 410);
+    const expiredJson = await expiredRes.json();
+    assert.strictEqual(expiredJson.expired, true);
+    assert.strictEqual(expiredJson.ended, true);
+  });
+
+  it("POST /api/share/close enforces admin auth and purges session, notes, and photos in one step", async () => {
+    const storage = new LocalSqliteAdapter(":memory:");
+    await storage.init();
+    const app = createSyncApp(storage, storage);
+
+    const sku = "RE-VRC-26-CLOSE";
+    const createA = await (
+      await app.request("/api/share/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sku,
+          adminDeviceId: "dev-alice",
+          adminRefereeName: "Alice",
+        }),
+      })
+    ).json();
+    const shareA = createA.session.id;
+
+    // Sibling session on same SKU must remain untouched
+    const createB = await (
+      await app.request("/api/share/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sku,
+          adminDeviceId: "dev-eve",
+          adminRefereeName: "Eve",
+          force: true,
+        }),
+      })
+    ).json();
+    const shareB = createB.session.id;
+
+    await app.request("/api/share/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ shareId: shareA, deviceId: "dev-bob", refereeName: "Bob" }),
+    });
+    await app.request("/api/share/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ shareId: shareA, deviceId: "dev-carol", refereeName: "Carol" }),
+    });
+
+    // Seed notes and photo blobs for both sessions
+    await storage.applyNoteChanges(
+      sku,
+      [
+        {
+          id: "close-note-a",
+          sku,
+          teamNumber: "100A",
+          ruleCodes: ["G1"],
+          severity: "minor",
+          notes: "Session A note",
+          refereeName: "Alice",
+          deviceId: "dev-alice",
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          isDeleted: false,
+          version: 0,
+        },
+      ],
+      shareA
+    );
+    await storage.applyNoteChanges(
+      sku,
+      [
+        {
+          id: "close-note-b",
+          sku,
+          teamNumber: "200B",
+          ruleCodes: ["G2"],
+          severity: "major",
+          notes: "Session B note",
+          refereeName: "Eve",
+          deviceId: "dev-eve",
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          isDeleted: false,
+          version: 0,
+        },
+      ],
+      shareB
+    );
+    await storage.put(`photos/${shareA}/pa.jpg`, new Uint8Array([0xff, 0xd8, 0xff]), "image/jpeg");
+    await storage.savePhotoMeta({
+      id: "pa",
+      noteId: "close-note-a",
+      sku,
+      shareId: shareA,
+      deviceId: "dev-alice",
+      mimeType: "image/jpeg",
+      sizeBytes: 3,
+      createdAt: Date.now(),
+      objectKey: `photos/${shareA}/pa.jpg`,
+    });
+    await storage.put(`photos/${shareB}/pb.jpg`, new Uint8Array([0xff, 0xd8, 0xff]), "image/jpeg");
+    await storage.savePhotoMeta({
+      id: "pb",
+      noteId: "close-note-b",
+      sku,
+      shareId: shareB,
+      deviceId: "dev-eve",
+      mimeType: "image/jpeg",
+      sizeBytes: 3,
+      createdAt: Date.now(),
+      objectKey: `photos/${shareB}/pb.jpg`,
+    });
+
+    // Missing fields -> 400
+    assert.strictEqual(
+      (
+        await app.request("/api/share/close", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ shareId: shareA }),
+        })
+      ).status,
+      400
+    );
+
+    // Unknown session -> 404
+    assert.strictEqual(
+      (
+        await app.request("/api/share/close", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ shareId: "NOPE99", adminDeviceId: "dev-alice" }),
+        })
+      ).status,
+      404
+    );
+
+    // Non-admin member cannot close -> 403
+    assert.strictEqual(
+      (
+        await app.request("/api/share/close", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ shareId: shareA, adminDeviceId: "dev-bob" }),
+        })
+      ).status,
+      403
+    );
+
+    // Promote Bob and verify promoted co-admin can close session A in one step while Carol is still connected
+    await app.request("/api/share/update-role", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: shareA,
+        adminDeviceId: "dev-alice",
+        targetDeviceId: "dev-bob",
+        role: "admin",
+      }),
+    });
+
+    const closeRes = await app.request("/api/share/close", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ shareId: shareA.toLowerCase(), adminDeviceId: "dev-bob" }),
+    });
+    assert.strictEqual(closeRes.status, 200);
+    const closeJson = await closeRes.json();
+    assert.strictEqual(closeJson.success, true);
+    assert.strictEqual(closeJson.deleted, true);
+    assert.strictEqual(closeJson.shareId, shareA);
+    assert.strictEqual(closeJson.purgedPhotos, 1);
+
+    // Session A and all its data are gone; session B is untouched
+    assert.strictEqual(await storage.getShareSession(shareA), null);
+    assert.strictEqual((await storage.getNotesSince(sku, 0, shareA)).length, 0);
+    assert.strictEqual(await storage.getPhotoMeta("pa"), null);
+    assert.strictEqual(await storage.get(`photos/${shareA}/pa.jpg`), null);
+
+    assert.ok(await storage.getShareSession(shareB));
+    assert.strictEqual((await storage.getNotesSince(sku, 0, shareB)).length, 1);
+    assert.ok(await storage.getPhotoMeta("pb"));
+    assert.ok(await storage.get(`photos/${shareB}/pb.jpg`));
+
+    // Closing an expired session returns 410
+    (storage as any).db
+      .prepare("UPDATE share_sessions SET updatedAt = ? WHERE id = ?")
+      .run(Date.now() - 31 * 24 * 60 * 60 * 1000, shareB);
+    const expiredCloseRes = await app.request("/api/share/close", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ shareId: shareB, adminDeviceId: "dev-eve" }),
+    });
+    assert.strictEqual(expiredCloseRes.status, 410);
+    const expiredCloseJson = await expiredCloseRes.json();
+    assert.strictEqual(expiredCloseJson.expired, true);
+    assert.strictEqual(expiredCloseJson.ended, true);
   });
 });

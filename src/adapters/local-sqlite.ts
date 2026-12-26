@@ -9,7 +9,14 @@ import {
   type ShareSessionRecord,
   type ShareSessionSettingsUpdate,
   type ShareParticipant,
+  type ShareParticipantRole,
 } from "../core/types.js";
+import {
+  applyAdminTransfer,
+  applyParticipantRoleUpdate,
+  computeParticipantRemoval,
+  isParticipantAdmin,
+} from "../core/share-roles.js";
 import {
   mergeNoteEditHistories,
   mergeNoteReports,
@@ -413,9 +420,14 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
       if (oldName && newName && oldName !== newName && !previousNames.includes(oldName)) {
         previousNames.push(oldName);
       }
+      const preservedRole: ShareParticipantRole =
+        isParticipantAdmin(session, existing) || participant.role === "admin"
+          ? "admin"
+          : "member";
       session.participants[existingIdx] = {
         ...existing,
         refereeName: newName,
+        role: preservedRole,
         previousNames,
         joinedAt: participant.joinedAt,
       };
@@ -502,6 +514,93 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
     return updatedSessions;
   }
 
+  async updateParticipantRole(
+    shareId: string,
+    targetDeviceId: string,
+    role: ShareParticipantRole
+  ): Promise<ShareSessionRecord | null> {
+    const session = await this.getShareSession(shareId);
+    if (!session) return null;
+
+    const updated = applyParticipantRoleUpdate(session, targetDeviceId, role);
+    if (!updated) return null;
+
+    const stmt = this.db.prepare(
+      "UPDATE share_sessions SET participantsJson = ?, adminDeviceId = ?, adminRefereeName = ?, updatedAt = ? WHERE id = ?"
+    );
+    stmt.run(
+      JSON.stringify(updated.participants),
+      updated.adminDeviceId,
+      updated.adminRefereeName,
+      updated.updatedAt,
+      shareId
+    );
+    return updated;
+  }
+
+  private deleteSessionAndData(shareId: string, sku: string): string[] {
+    const photoRows = this.db
+      .prepare("SELECT objectKey FROM note_photos WHERE shareId = ?")
+      .all(shareId) as { objectKey: string }[];
+    const deletedPhotoKeys = photoRows.map((r) => r.objectKey).filter(Boolean);
+
+    this.db.exec("BEGIN;");
+    try {
+      this.db.prepare("DELETE FROM share_sessions WHERE id = ?").run(shareId);
+      this.db
+        .prepare(
+          "DELETE FROM notes WHERE shareId = ? OR (sku = ? AND shareId IS NULL AND NOT EXISTS (SELECT 1 FROM share_sessions WHERE sku = ? AND id != ?))"
+        )
+        .run(shareId, sku, sku, shareId);
+      this.db.prepare("DELETE FROM note_photos WHERE shareId = ?").run(shareId);
+      for (const key of deletedPhotoKeys) {
+        this.db.prepare("DELETE FROM note_photo_blobs WHERE objectKey = ?").run(key);
+      }
+      this.db.exec("COMMIT;");
+    } catch (err) {
+      this.db.exec("ROLLBACK;");
+      throw err;
+    }
+
+    return deletedPhotoKeys;
+  }
+
+  async transferAdmin(
+    shareId: string,
+    currentAdminDeviceId: string,
+    newAdminDeviceId: string
+  ): Promise<ShareSessionRecord | null> {
+    const session = await this.getShareSession(shareId);
+    if (!session) return null;
+
+    const updated = applyAdminTransfer(session, currentAdminDeviceId, newAdminDeviceId);
+    if (!updated) return null;
+
+    const stmt = this.db.prepare(
+      "UPDATE share_sessions SET participantsJson = ?, adminDeviceId = ?, adminRefereeName = ?, updatedAt = ? WHERE id = ?"
+    );
+    stmt.run(
+      JSON.stringify(updated.participants),
+      updated.adminDeviceId,
+      updated.adminRefereeName,
+      updated.updatedAt,
+      shareId
+    );
+    return updated;
+  }
+
+  async closeShareSession(
+    shareId: string
+  ): Promise<{ deleted: boolean; deletedPhotoKeys: string[] }> {
+    const session = await this.getShareSession(shareId);
+    if (!session) {
+      return { deleted: false, deletedPhotoKeys: [] };
+    }
+
+    const deletedPhotoKeys = this.deleteSessionAndData(shareId, session.sku);
+    return { deleted: true, deletedPhotoKeys };
+  }
+
   async removeParticipant(
     shareId: string,
     deviceId: string
@@ -511,47 +610,27 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
       return { session: null, deleted: false };
     }
 
-    const isAdmin = session.adminDeviceId === deviceId;
-    if (isAdmin && session.participants.length > 1) {
-      throw new Error("ADMIN_CANNOT_LEAVE_WITH_ACTIVE_PARTICIPANTS");
-    }
+    const removal = computeParticipantRemoval(session, deviceId);
 
-    const updatedParticipants = session.participants.filter((p: ShareParticipant) => p.deviceId !== deviceId);
-
-    if (updatedParticipants.length === 0) {
-      const photoRows = this.db
-        .prepare("SELECT objectKey FROM note_photos WHERE shareId = ?")
-        .all(shareId) as { objectKey: string }[];
-      const deletedPhotoKeys = photoRows.map((r) => r.objectKey).filter(Boolean);
-
+    if (removal.deleted) {
       // Last participant (or admin when alone) left -> delete share session and purge only its notes & photos
-      this.db.exec("BEGIN;");
-      try {
-        this.db.prepare("DELETE FROM share_sessions WHERE id = ?").run(shareId);
-        this.db
-          .prepare(
-            "DELETE FROM notes WHERE shareId = ? OR (sku = ? AND shareId IS NULL AND NOT EXISTS (SELECT 1 FROM share_sessions WHERE sku = ? AND id != ?))"
-          )
-          .run(shareId, session.sku, session.sku, shareId);
-        this.db.prepare("DELETE FROM note_photos WHERE shareId = ?").run(shareId);
-        for (const key of deletedPhotoKeys) {
-          this.db.prepare("DELETE FROM note_photo_blobs WHERE objectKey = ?").run(key);
-        }
-        this.db.exec("COMMIT;");
-      } catch (err) {
-        this.db.exec("ROLLBACK;");
-        throw err;
-      }
+      const deletedPhotoKeys = this.deleteSessionAndData(shareId, session.sku);
       return { session: null, deleted: true, deletedPhotoKeys };
     }
 
-    session.participants = updatedParticipants;
-    session.updatedAt = Date.now();
+    const updated = removal.session;
+    const stmt = this.db.prepare(
+      "UPDATE share_sessions SET participantsJson = ?, adminDeviceId = ?, adminRefereeName = ?, updatedAt = ? WHERE id = ?"
+    );
+    stmt.run(
+      JSON.stringify(updated.participants),
+      updated.adminDeviceId,
+      updated.adminRefereeName,
+      updated.updatedAt,
+      shareId
+    );
 
-    const stmt = this.db.prepare("UPDATE share_sessions SET participantsJson = ?, updatedAt = ? WHERE id = ?");
-    stmt.run(JSON.stringify(session.participants), session.updatedAt, shareId);
-
-    return { session, deleted: false };
+    return { session: updated, deleted: false };
   }
 
   async deleteShareSession(shareId: string): Promise<void> {

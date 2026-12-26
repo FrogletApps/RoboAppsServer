@@ -10,7 +10,14 @@ import {
   type ShareSessionRecord,
   type ShareSessionSettingsUpdate,
   type ShareParticipant,
+  type ShareParticipantRole,
 } from "../core/types.js";
+import {
+  applyAdminTransfer,
+  applyParticipantRoleUpdate,
+  computeParticipantRemoval,
+  isParticipantAdmin,
+} from "../core/share-roles.js";
 import {
   mergeNoteEditHistories,
   mergeNoteReports,
@@ -517,9 +524,14 @@ export class CloudflareD1Adapter implements StorageAdapter {
       if (oldName && newName && oldName !== newName && !previousNames.includes(oldName)) {
         previousNames.push(oldName);
       }
+      const preservedRole: ShareParticipantRole =
+        isParticipantAdmin(session, existing) || participant.role === "admin"
+          ? "admin"
+          : "member";
       session.participants[existingIdx] = {
         ...existing,
         refereeName: newName,
+        role: preservedRole,
         previousNames,
         joinedAt: participant.joinedAt,
       };
@@ -615,6 +627,92 @@ export class CloudflareD1Adapter implements StorageAdapter {
     return updatedSessions;
   }
 
+  async updateParticipantRole(
+    shareId: string,
+    targetDeviceId: string,
+    role: ShareParticipantRole
+  ): Promise<ShareSessionRecord | null> {
+    const session = await this.getShareSession(shareId);
+    if (!session) return null;
+
+    const updated = applyParticipantRoleUpdate(session, targetDeviceId, role);
+    if (!updated) return null;
+
+    await this.db
+      .prepare(
+        "UPDATE share_sessions SET participantsJson = ?, adminDeviceId = ?, adminRefereeName = ?, updatedAt = ? WHERE id = ?"
+      )
+      .bind(
+        JSON.stringify(updated.participants),
+        updated.adminDeviceId,
+        updated.adminRefereeName,
+        updated.updatedAt,
+        shareId
+      )
+      .run();
+
+    return updated;
+  }
+
+  private async deleteSessionAndData(shareId: string, sku: string): Promise<string[]> {
+    const { results: photoRows } = await this.db
+      .prepare("SELECT objectKey FROM note_photos WHERE shareId = ?")
+      .bind(shareId)
+      .all<{ objectKey: string }>();
+    const deletedPhotoKeys = (photoRows || []).map((r) => r.objectKey).filter(Boolean);
+
+    await this.db.batch([
+      this.db.prepare("DELETE FROM share_sessions WHERE id = ?").bind(shareId),
+      this.db
+        .prepare(
+          "DELETE FROM notes WHERE shareId = ? OR (sku = ? AND shareId IS NULL AND NOT EXISTS (SELECT 1 FROM share_sessions WHERE sku = ? AND id != ?))"
+        )
+        .bind(shareId, sku, sku, shareId),
+      this.db.prepare("DELETE FROM note_photos WHERE shareId = ?").bind(shareId),
+    ]);
+
+    return deletedPhotoKeys;
+  }
+
+  async transferAdmin(
+    shareId: string,
+    currentAdminDeviceId: string,
+    newAdminDeviceId: string
+  ): Promise<ShareSessionRecord | null> {
+    const session = await this.getShareSession(shareId);
+    if (!session) return null;
+
+    const updated = applyAdminTransfer(session, currentAdminDeviceId, newAdminDeviceId);
+    if (!updated) return null;
+
+    await this.db
+      .prepare(
+        "UPDATE share_sessions SET participantsJson = ?, adminDeviceId = ?, adminRefereeName = ?, updatedAt = ? WHERE id = ?"
+      )
+      .bind(
+        JSON.stringify(updated.participants),
+        updated.adminDeviceId,
+        updated.adminRefereeName,
+        updated.updatedAt,
+        shareId
+      )
+      .run();
+
+    return updated;
+  }
+
+  async closeShareSession(
+    shareId: string
+  ): Promise<{ deleted: boolean; deletedPhotoKeys: string[] }> {
+    const session = await this.getShareSession(shareId);
+    if (!session) {
+      return { deleted: false, deletedPhotoKeys: [] };
+    }
+
+    const deletedPhotoKeys = await this.deleteSessionAndData(shareId, session.sku);
+    return { deleted: true, deletedPhotoKeys };
+  }
+
   async removeParticipant(
     shareId: string,
     deviceId: string
@@ -624,42 +722,28 @@ export class CloudflareD1Adapter implements StorageAdapter {
       return { session: null, deleted: false };
     }
 
-    const isAdmin = session.adminDeviceId === deviceId;
-    if (isAdmin && session.participants.length > 1) {
-      throw new Error("ADMIN_CANNOT_LEAVE_WITH_ACTIVE_PARTICIPANTS");
-    }
+    const removal = computeParticipantRemoval(session, deviceId);
 
-    const updatedParticipants = session.participants.filter((p: ShareParticipant) => p.deviceId !== deviceId);
-
-    if (updatedParticipants.length === 0) {
-      const { results: photoRows } = await this.db
-        .prepare("SELECT objectKey FROM note_photos WHERE shareId = ?")
-        .bind(shareId)
-        .all<{ objectKey: string }>();
-      const deletedPhotoKeys = (photoRows || []).map((r) => r.objectKey).filter(Boolean);
-
-      await this.db.batch([
-        this.db.prepare("DELETE FROM share_sessions WHERE id = ?").bind(shareId),
-        this.db
-          .prepare(
-            "DELETE FROM notes WHERE shareId = ? OR (sku = ? AND shareId IS NULL AND NOT EXISTS (SELECT 1 FROM share_sessions WHERE sku = ? AND id != ?))"
-          )
-          .bind(shareId, session.sku, session.sku, shareId),
-        this.db.prepare("DELETE FROM note_photos WHERE shareId = ?").bind(shareId),
-      ]);
+    if (removal.deleted) {
+      const deletedPhotoKeys = await this.deleteSessionAndData(shareId, session.sku);
       return { session: null, deleted: true, deletedPhotoKeys };
     }
 
-    session.participants = updatedParticipants;
-    session.updatedAt = Date.now();
+    const updated = removal.session;
+    await this.db
+      .prepare(
+        "UPDATE share_sessions SET participantsJson = ?, adminDeviceId = ?, adminRefereeName = ?, updatedAt = ? WHERE id = ?"
+      )
+      .bind(
+        JSON.stringify(updated.participants),
+        updated.adminDeviceId,
+        updated.adminRefereeName,
+        updated.updatedAt,
+        shareId
+      )
+      .run();
 
-    await this.db.prepare("UPDATE share_sessions SET participantsJson = ?, updatedAt = ? WHERE id = ?").bind(
-      JSON.stringify(session.participants),
-      session.updatedAt,
-      shareId
-    ).run();
-
-    return { session, deleted: false };
+    return { session: updated, deleted: false };
   }
 
   async deleteShareSession(shareId: string): Promise<void> {
