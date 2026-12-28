@@ -494,6 +494,114 @@ describe("Secure Share Server Endpoints", () => {
     assert.strictEqual(joinJson.session.participants[1].refereeName, "Bob Field Ref");
   });
 
+  it("POST /api/share/join rejects a mismatched sku without adding or updating participants", async () => {
+    const storage = new MockShareStorageAdapter();
+    const app = createSyncApp(storage);
+
+    const createRes = await app.request("/api/share/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sku: "RE-VRC-24-1234",
+        adminDeviceId: "dev-admin-1",
+        adminRefereeName: "Alice Head Ref",
+      }),
+    });
+    const { session, sessionToken: adminToken } = await createRes.json();
+
+    const mismatchRes = await app.request("/api/share/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        sku: "RE-VRC-24-9999",
+        deviceId: "dev-referee-2",
+        refereeName: "Bob Wrong Event",
+      }),
+    });
+
+    assert.strictEqual(mismatchRes.status, 403);
+    const mismatchJson = await mismatchRes.json();
+    assert.strictEqual(mismatchJson.code, "SKU_MISMATCH");
+    assert.strictEqual(mismatchJson.error, "Share session does not match event SKU");
+    assert.strictEqual(mismatchJson.session, undefined);
+    assert.strictEqual(mismatchJson.sessionToken, undefined);
+    assert.strictEqual(storage.shareSessions[0].participants.length, 1);
+
+    const existingMismatchRes = await app.request("/api/share/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({
+        shareId: session.id,
+        sku: "RE-VRC-24-9999",
+        deviceId: "dev-admin-1",
+        refereeName: "Alice Wrong Event",
+      }),
+    });
+
+    assert.strictEqual(existingMismatchRes.status, 403);
+    const existingMismatchJson = await existingMismatchRes.json();
+    assert.strictEqual(existingMismatchJson.code, "SKU_MISMATCH");
+    assert.strictEqual(existingMismatchJson.error, "Share session does not match event SKU");
+    assert.strictEqual(storage.shareSessions[0].participants.length, 1);
+    assert.strictEqual(storage.shareSessions[0].participants[0].refereeName, "Alice Head Ref");
+  });
+
+  it("POST /api/share/join allows matching sku (case/whitespace-insensitive) and omitted sku", async () => {
+    const storage = new MockShareStorageAdapter();
+    const app = createSyncApp(storage);
+
+    const createRes = await app.request("/api/share/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sku: "RE-VRC-24-1234",
+        adminDeviceId: "dev-admin-1",
+        adminRefereeName: "Alice Head Ref",
+      }),
+    });
+    const { session } = await createRes.json();
+
+    const matchedRes = await app.request("/api/share/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        sku: "  re-vrc-24-1234  ",
+        deviceId: "dev-referee-2",
+        refereeName: "Bob Field Ref",
+      }),
+    });
+
+    assert.strictEqual(matchedRes.status, 200);
+    const matchedJson = await matchedRes.json();
+    assert.strictEqual(matchedJson.success, true);
+    assert.strictEqual(typeof matchedJson.sessionToken, "string");
+    assert.ok(matchedJson.sessionToken.length > 0);
+    assert.strictEqual(matchedJson.session.participants.length, 2);
+    assert.strictEqual(matchedJson.session.participants[1].deviceId, "dev-referee-2");
+    assert.strictEqual(matchedJson.session.participants[1].role, "member");
+
+    const omittedRes = await app.request("/api/share/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shareId: session.id,
+        deviceId: "dev-referee-3",
+        refereeName: "Carol Field Ref",
+      }),
+    });
+
+    assert.strictEqual(omittedRes.status, 200);
+    const omittedJson = await omittedRes.json();
+    assert.strictEqual(omittedJson.success, true);
+    assert.strictEqual(typeof omittedJson.sessionToken, "string");
+    assert.ok(omittedJson.sessionToken.length > 0);
+    assert.strictEqual(omittedJson.session.participants.length, 3);
+    assert.strictEqual(omittedJson.session.participants[2].deviceId, "dev-referee-3");
+    assert.strictEqual(omittedJson.session.participants[2].role, "member");
+  });
+
   it("POST /api/share/remove-participant allows admin to remove a member", async () => {
     const storage = new MockShareStorageAdapter();
     const app = createSyncApp(storage);

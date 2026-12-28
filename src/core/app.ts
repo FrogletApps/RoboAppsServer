@@ -1286,6 +1286,7 @@ export function createSyncApp(
 
     const deviceId = typeof body.deviceId === "string" ? body.deviceId.trim() : "";
     const refereeName = typeof body.refereeName === "string" ? body.refereeName.trim() : "";
+    const requestedSku = typeof body.sku === "string" ? body.sku.trim() : "";
 
     if (!deviceId || !refereeName) {
       return c.json({ error: "Missing required fields: deviceId, refereeName" }, 400);
@@ -1310,6 +1311,16 @@ export function createSyncApp(
       return c.json(
         { error: "Share session has expired due to inactivity", expired: true, ended: true },
         410
+      );
+    }
+
+    if (requestedSku && session.sku.trim().toUpperCase() !== requestedSku.toUpperCase()) {
+      return c.json(
+        {
+          error: "Share session does not match event SKU",
+          code: "SKU_MISMATCH",
+        },
+        403
       );
     }
 
