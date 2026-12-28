@@ -1330,4 +1330,95 @@ describe("LocalSqliteAdapter", () => {
       }
     );
   });
+
+  it("should look up sessions via getShareSessionsForDevice safely with LIKE wildcards and preserve tokenHash", async () => {
+    const adapter = new LocalSqliteAdapter(":memory:");
+    await adapter.init();
+
+    const targetDeviceId = "dev%tok_1\\x";
+    const otherDeviceId = "devXtokY1Zx";
+
+    await adapter.createShareSession({
+      id: "TOK_S1",
+      sku: "RE-VRC-26-TOK1",
+      adminDeviceId: targetDeviceId,
+      adminRefereeName: "Alice",
+      createdAt: 1000,
+      updatedAt: 1000,
+      participants: [
+        {
+          deviceId: targetDeviceId,
+          refereeName: "Alice",
+          role: "admin",
+          joinedAt: 1000,
+          tokenHash: "hash-alice",
+        },
+        {
+          deviceId: "dev-bob",
+          refereeName: "Bob",
+          role: "member",
+          joinedAt: 1100,
+          tokenHash: "hash-bob",
+        },
+      ],
+    });
+    await adapter.createShareSession({
+      id: "TOK_S2",
+      sku: "RE-VRC-26-TOK2",
+      adminDeviceId: otherDeviceId,
+      adminRefereeName: "Other",
+      createdAt: 1000,
+      updatedAt: 1000,
+      participants: [
+        {
+          deviceId: otherDeviceId,
+          refereeName: "Other",
+          role: "admin",
+          joinedAt: 1000,
+          tokenHash: "hash-other",
+        },
+      ],
+    });
+
+    const found = await adapter.getShareSessionsForDevice(targetDeviceId);
+    assert.strictEqual(found.length, 1);
+    assert.strictEqual(found[0].id, "TOK_S1");
+
+    // addParticipant without tokenHash preserves existing hash
+    const afterRejoin = await adapter.addParticipant("TOK_S1", {
+      deviceId: targetDeviceId,
+      refereeName: "Alice Updated",
+      role: "admin",
+      joinedAt: 1200,
+    });
+    assert.strictEqual(
+      afterRejoin?.participants.find((p) => p.deviceId === targetDeviceId)?.tokenHash,
+      "hash-alice"
+    );
+
+    // updateParticipantName preserves tokenHash
+    const renamed = await adapter.updateParticipantName(targetDeviceId, "Alice Final", "TOK_S1");
+    assert.strictEqual(
+      renamed[0].participants.find((p) => p.deviceId === targetDeviceId)?.tokenHash,
+      "hash-alice"
+    );
+
+    // updateParticipantRole preserves tokenHash
+    const promoted = await adapter.updateParticipantRole("TOK_S1", "dev-bob", "admin");
+    assert.strictEqual(
+      promoted?.participants.find((p) => p.deviceId === "dev-bob")?.tokenHash,
+      "hash-bob"
+    );
+
+    // transferAdmin preserves tokenHash
+    const transferred = await adapter.transferAdmin("TOK_S1", targetDeviceId, "dev-bob");
+    assert.strictEqual(
+      transferred?.participants.find((p) => p.deviceId === targetDeviceId)?.tokenHash,
+      "hash-alice"
+    );
+    assert.strictEqual(
+      transferred?.participants.find((p) => p.deviceId === "dev-bob")?.tokenHash,
+      "hash-bob"
+    );
+  });
 });

@@ -185,6 +185,122 @@ describe("CloudflareD1Adapter - updateParticipantName escaping test", () => {
     assert.strictEqual(preparedQueries[0].params[0], "dev%123");
     assert.strictEqual(preparedQueries[0].params[1], '%"deviceId":"dev\\%123"%');
   });
+
+  it("should expose getShareSessionsForDevice with wildcard escaping and preserve tokenHash across updates", async () => {
+    const preparedQueries: { query: string; params: any[] }[] = [];
+    const rows = new Map<string, any>([
+      [
+        "D1TOK1",
+        {
+          id: "D1TOK1",
+          sku: "RE-VRC-26-TOK",
+          adminDeviceId: "dev%1_a",
+          adminRefereeName: "Alice",
+          createdAt: 1000,
+          updatedAt: 1000,
+          participantsJson: JSON.stringify([
+            {
+              deviceId: "dev%1_a",
+              refereeName: "Alice",
+              role: "admin",
+              joinedAt: 1000,
+              tokenHash: "d1-hash-alice",
+            },
+            {
+              deviceId: "dev-bob",
+              refereeName: "Bob",
+              role: "member",
+              joinedAt: 1100,
+              tokenHash: "d1-hash-bob",
+            },
+          ]),
+        },
+      ],
+    ]);
+
+    const mockDb = {
+      prepare(query: string) {
+        const boundParams: any[] = [];
+        return {
+          bind(...params: any[]) {
+            boundParams.push(...params);
+            return this;
+          },
+          async first<T = any>(): Promise<T | null> {
+            if (query.includes("SELECT * FROM share_sessions WHERE id = ?")) {
+              return (rows.get(boundParams[0]) as T) || null;
+            }
+            return null;
+          },
+          async all<T = any>(): Promise<{ results: T[] }> {
+            preparedQueries.push({ query, params: [...boundParams] });
+            return { results: Array.from(rows.values()) as T[] };
+          },
+          async run() {
+            const row = rows.get("D1TOK1");
+            if (
+              query.includes(
+                "UPDATE share_sessions SET participantsJson = ?, adminDeviceId = ?, adminRefereeName = ?, updatedAt = ? WHERE id = ?"
+              )
+            ) {
+              row.participantsJson = boundParams[0];
+              row.adminDeviceId = boundParams[1];
+              row.adminRefereeName = boundParams[2];
+              row.updatedAt = boundParams[3];
+            } else if (
+              query.includes(
+                "UPDATE share_sessions SET participantsJson = ?, adminRefereeName = ?, updatedAt = ? WHERE id = ?"
+              )
+            ) {
+              row.participantsJson = boundParams[0];
+              row.adminRefereeName = boundParams[1];
+              row.updatedAt = boundParams[2];
+            }
+            return { success: true };
+          },
+        };
+      },
+    };
+
+    const adapter = new CloudflareD1Adapter(mockDb as any);
+    const sessions = await adapter.getShareSessionsForDevice("dev%1_a");
+    assert.strictEqual(sessions.length, 1);
+    assert.ok(preparedQueries[0].query.includes("ESCAPE '\\'"));
+    assert.strictEqual(preparedQueries[0].params[1], '%"deviceId":"dev\\%1\\_a"%');
+
+    const rejoined = await adapter.addParticipant("D1TOK1", {
+      deviceId: "dev%1_a",
+      refereeName: "Alice 2",
+      role: "admin",
+      joinedAt: 1200,
+    });
+    assert.strictEqual(
+      rejoined?.participants.find((p) => p.deviceId === "dev%1_a")?.tokenHash,
+      "d1-hash-alice"
+    );
+
+    const renamed = await adapter.updateParticipantName("dev%1_a", "Alice 3", "D1TOK1");
+    assert.strictEqual(
+      renamed[0].participants.find((p) => p.deviceId === "dev%1_a")?.tokenHash,
+      "d1-hash-alice"
+    );
+
+    const promoted = await adapter.updateParticipantRole("D1TOK1", "dev-bob", "admin");
+    assert.strictEqual(
+      promoted?.participants.find((p) => p.deviceId === "dev-bob")?.tokenHash,
+      "d1-hash-bob"
+    );
+
+    const transferred = await adapter.transferAdmin("D1TOK1", "dev%1_a", "dev-bob");
+    assert.strictEqual(
+      transferred?.participants.find((p) => p.deviceId === "dev%1_a")?.tokenHash,
+      "d1-hash-alice"
+    );
+    assert.strictEqual(
+      transferred?.participants.find((p) => p.deviceId === "dev-bob")?.tokenHash,
+      "d1-hash-bob"
+    );
+  });
 });
 
 describe("CloudflareD1Adapter - touchShareSession and purgeExpiredSessions", () => {

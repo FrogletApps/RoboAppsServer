@@ -5,7 +5,9 @@ import {
   isSessionAdmin,
   purgeExpiredSessions,
   resolveSessionRetentionDays,
+  resolveShareAuthMode,
 } from "../src/core/app.js";
+import { hashSessionToken } from "../src/core/share-auth.js";
 import {
   applyAdminTransfer,
   applyParticipantRoleUpdate,
@@ -62,6 +64,11 @@ class MockShareStorageAdapter implements StorageAdapter {
   async getActiveSharesForSku(sku: string): Promise<ShareSessionRecord[]> {
     return this.shareSessions.filter((s) => s.sku === sku);
   }
+  async getShareSessionsForDevice(deviceId: string): Promise<ShareSessionRecord[]> {
+    return this.shareSessions.filter(
+      (s) => s.participants.some((p) => p.deviceId === deviceId) || s.adminDeviceId === deviceId
+    );
+  }
   async addParticipant(shareId: string, participant: ShareParticipant): Promise<ShareSessionRecord | null> {
     const s = await this.getShareSession(shareId);
     if (!s) return null;
@@ -84,6 +91,7 @@ class MockShareStorageAdapter implements StorageAdapter {
         role: preservedRole,
         previousNames,
         joinedAt: participant.joinedAt,
+        ...(participant.tokenHash ? { tokenHash: participant.tokenHash } : {}),
       };
       if (s.adminDeviceId === participant.deviceId) {
         s.adminRefereeName = newName;
@@ -395,6 +403,7 @@ describe("Secure Share Server Endpoints", () => {
   it("POST /api/share/update-name does not leak session or shareId to non-member querying by sku", async () => {
     const storage = new MockShareStorageAdapter();
     const app = createSyncApp(storage);
+    const strictApp = createSyncApp(storage, undefined, { shareAuthMode: "strict" });
 
     await app.request("/api/share/create", {
       method: "POST",
@@ -406,9 +415,39 @@ describe("Secure Share Server Endpoints", () => {
       }),
     });
 
-    const probeRes = await app.request("/api/share/update-name", {
+    // Default compat mode without token -> empty result and no session leaked
+    const compatProbeRes = await app.request("/api/share/update-name", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sku: "RE-VRC-24-1234",
+        deviceId: "dev-intruder",
+        refereeName: "Intruder",
+      }),
+    });
+    assert.strictEqual(compatProbeRes.status, 200);
+    const compatProbeJson = await compatProbeRes.json();
+    assert.strictEqual(compatProbeJson.session, null);
+    assert.deepStrictEqual(compatProbeJson.updatedSessions, []);
+
+    // Strict mode without token -> 401 and no session leaked
+    const unauthProbeRes = await strictApp.request("/api/share/update-name", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sku: "RE-VRC-24-1234",
+        deviceId: "dev-intruder",
+        refereeName: "Intruder",
+      }),
+    });
+    assert.strictEqual(unauthProbeRes.status, 401);
+    const unauthProbeJson = await unauthProbeRes.json();
+    assert.strictEqual(unauthProbeJson.session, undefined);
+
+    // Strict mode with random token -> empty result and no session leaked
+    const probeRes = await strictApp.request("/api/share/update-name", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer random-token" },
       body: JSON.stringify({
         sku: "RE-VRC-24-1234",
         deviceId: "dev-intruder",
@@ -468,9 +507,9 @@ describe("Secure Share Server Endpoints", () => {
         adminRefereeName: "Alice Head Ref",
       }),
     });
-    const { session } = await createRes.json();
+    const { session, sessionToken: adminToken } = await createRes.json();
 
-    await app.request("/api/share/join", {
+    const joinRes = await app.request("/api/share/join", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -479,11 +518,12 @@ describe("Secure Share Server Endpoints", () => {
         refereeName: "Bob Field Ref",
       }),
     });
+    const { sessionToken: bobToken } = await joinRes.json();
 
     // Non-admin cannot remove
     const failKick = await app.request("/api/share/remove-participant", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${bobToken}` },
       body: JSON.stringify({
         shareId: session.id,
         adminDeviceId: "dev-referee-2",
@@ -495,7 +535,7 @@ describe("Secure Share Server Endpoints", () => {
     // Admin removes Bob
     const kickRes = await app.request("/api/share/remove-participant", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
       body: JSON.stringify({
         shareId: session.id,
         adminDeviceId: "dev-admin-1",
@@ -521,7 +561,7 @@ describe("Secure Share Server Endpoints", () => {
         adminRefereeName: "Alice Head Ref",
       }),
     });
-    const { session } = await createRes.json();
+    const { session, sessionToken: adminToken } = await createRes.json();
 
     await app.request("/api/share/join", {
       method: "POST",
@@ -536,7 +576,7 @@ describe("Secure Share Server Endpoints", () => {
     // Admin attempts to leave while Bob is connected
     const leaveRes = await app.request("/api/share/leave", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
       body: JSON.stringify({
         shareId: session.id,
         deviceId: "dev-admin-1",
@@ -577,12 +617,12 @@ describe("Secure Share Server Endpoints", () => {
         adminRefereeName: "Alice Head Ref",
       }),
     });
-    const { session } = await createRes.json();
+    const { session, sessionToken: adminToken } = await createRes.json();
 
     // Admin is alone, leaves
     const leaveRes = await app.request("/api/share/leave", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
       body: JSON.stringify({
         shareId: session.id,
         deviceId: "dev-admin-1",
@@ -616,7 +656,7 @@ describe("Secure Share Server Endpoints", () => {
     const { session } = await createRes.json();
 
     // Member joins
-    await app.request("/api/share/join", {
+    const joinRes = await app.request("/api/share/join", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -625,11 +665,12 @@ describe("Secure Share Server Endpoints", () => {
         refereeName: "Bob Field Ref",
       }),
     });
+    const { sessionToken: bobToken } = await joinRes.json();
 
     // Member updates name to Bob Senior
     const updateRes1 = await app.request("/api/share/update-name", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${bobToken}` },
       body: JSON.stringify({
         shareId: session.id,
         deviceId: "dev-member-2",
@@ -645,7 +686,7 @@ describe("Secure Share Server Endpoints", () => {
     // Member updates name again to Bob Chief
     const updateRes2 = await app.request("/api/share/update-name", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${bobToken}` },
       body: JSON.stringify({
         deviceId: "dev-member-2",
         refereeName: "Bob Chief",
@@ -671,11 +712,11 @@ describe("Secure Share Server Endpoints", () => {
         adminRefereeName: "Alice Initial",
       }),
     });
-    const { session } = await createRes.json();
+    const { session, sessionToken: adminToken } = await createRes.json();
 
     const updateRes = await app.request("/api/share/update-name", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
       body: JSON.stringify({
         shareId: session.id,
         deviceId: "dev-admin-1",
@@ -703,9 +744,9 @@ describe("Secure Share Server Endpoints", () => {
         adminRefereeName: "Alice Head Ref",
       }),
     });
-    const { session } = await createRes.json();
+    const { session, sessionToken: adminToken } = await createRes.json();
 
-    await app.request("/api/share/join", {
+    const joinRes = await app.request("/api/share/join", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -714,11 +755,12 @@ describe("Secure Share Server Endpoints", () => {
         refereeName: "Bob Field Ref",
       }),
     });
+    const { sessionToken: bobToken } = await joinRes.json();
 
     // Blank adminDeviceId -> 400
     const blankAdminRes = await app.request("/api/share/update-name", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
       body: JSON.stringify({
         shareId: session.id,
         deviceId: "dev-member-2",
@@ -731,7 +773,7 @@ describe("Secure Share Server Endpoints", () => {
     // Missing shareId and sku with adminDeviceId -> 400
     const missingShareRes = await app.request("/api/share/update-name", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
       body: JSON.stringify({
         deviceId: "dev-member-2",
         refereeName: "Bob Renamed",
@@ -743,7 +785,7 @@ describe("Secure Share Server Endpoints", () => {
     // Non-admin member passing own adminDeviceId -> 403 and name unchanged
     const nonAdminRes = await app.request("/api/share/update-name", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${bobToken}` },
       body: JSON.stringify({
         shareId: session.id,
         deviceId: "dev-admin-1",
@@ -757,7 +799,7 @@ describe("Secure Share Server Endpoints", () => {
     // Outsider passing adminDeviceId with sku only -> 403
     const outsiderSkuRes = await app.request("/api/share/update-name", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${bobToken}` },
       body: JSON.stringify({
         sku: "RE-VRC-24-1234",
         deviceId: "dev-member-2",
@@ -770,7 +812,7 @@ describe("Secure Share Server Endpoints", () => {
     // Mismatched SKU with shareId -> 403
     const wrongSkuRes = await app.request("/api/share/update-name", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
       body: JSON.stringify({
         shareId: session.id,
         sku: "OTHER-SKU",
@@ -784,7 +826,7 @@ describe("Secure Share Server Endpoints", () => {
     // Unknown shareId -> 404
     const unknownShareRes = await app.request("/api/share/update-name", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
       body: JSON.stringify({
         shareId: "NOPE99",
         deviceId: "dev-member-2",
@@ -797,7 +839,7 @@ describe("Secure Share Server Endpoints", () => {
     // Target participant not in share session -> 404
     const unknownTargetRes = await app.request("/api/share/update-name", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
       body: JSON.stringify({
         shareId: session.id,
         deviceId: "dev-ghost",
@@ -810,7 +852,7 @@ describe("Secure Share Server Endpoints", () => {
     // Authorized admin renames member -> 200 and records previousNames
     const authorizedRes = await app.request("/api/share/update-name", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
       body: JSON.stringify({
         shareId: session.id,
         deviceId: "dev-member-2",
@@ -830,7 +872,7 @@ describe("Secure Share Server Endpoints", () => {
     storage.shareSessions[0].updatedAt = Date.now() - 31 * 24 * 60 * 60 * 1000;
     const expiredRes = await app.request("/api/share/update-name", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
       body: JSON.stringify({
         shareId: session.id,
         deviceId: "dev-member-2",
@@ -875,6 +917,24 @@ describe("Secure Share Server Endpoints", () => {
 
   it("POST /api/share/leave returns 500 when storage throws generic error with message", async () => {
     const storage = new MockShareStorageAdapter();
+    const token = "tok-leave-err-1";
+    await storage.createShareSession({
+      id: "ABCDEF",
+      sku: "RE-VRC-24-1234",
+      adminDeviceId: "dev-admin-1",
+      adminRefereeName: "Alice",
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      participants: [
+        {
+          deviceId: "dev-admin-1",
+          refereeName: "Alice",
+          role: "admin",
+          joinedAt: Date.now(),
+          tokenHash: await hashSessionToken(token),
+        },
+      ],
+    });
     storage.removeParticipant = async () => {
       throw new Error("Database error");
     };
@@ -882,7 +942,7 @@ describe("Secure Share Server Endpoints", () => {
 
     const res = await app.request("/api/share/leave", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
       body: JSON.stringify({
         shareId: "ABCDEF",
         deviceId: "dev-admin-1",
@@ -896,6 +956,24 @@ describe("Secure Share Server Endpoints", () => {
 
   it("POST /api/share/leave returns 500 with default message when storage throws error without message", async () => {
     const storage = new MockShareStorageAdapter();
+    const token = "tok-leave-err-2";
+    await storage.createShareSession({
+      id: "ABCDEF",
+      sku: "RE-VRC-24-1234",
+      adminDeviceId: "dev-admin-1",
+      adminRefereeName: "Alice",
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      participants: [
+        {
+          deviceId: "dev-admin-1",
+          refereeName: "Alice",
+          role: "admin",
+          joinedAt: Date.now(),
+          tokenHash: await hashSessionToken(token),
+        },
+      ],
+    });
     storage.removeParticipant = async () => {
       throw {};
     };
@@ -903,7 +981,7 @@ describe("Secure Share Server Endpoints", () => {
 
     const res = await app.request("/api/share/leave", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
       body: JSON.stringify({
         shareId: "ABCDEF",
         deviceId: "dev-admin-1",
@@ -928,7 +1006,7 @@ describe("Secure Share Server Endpoints", () => {
         adminRefereeName: "Alice Head Ref",
       }),
     });
-    const { session } = await createRes.json();
+    const { session, sessionToken: adminToken } = await createRes.json();
 
     await app.request("/api/share/join", {
       method: "POST",
@@ -947,7 +1025,7 @@ describe("Secure Share Server Endpoints", () => {
 
     const errRes1 = await app.request("/api/share/remove-participant", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
       body: JSON.stringify({
         shareId: session.id,
         adminDeviceId: "dev-admin-1",
@@ -966,7 +1044,7 @@ describe("Secure Share Server Endpoints", () => {
 
     const errRes2 = await app.request("/api/share/remove-participant", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
       body: JSON.stringify({
         shareId: session.id,
         adminDeviceId: "dev-admin-1",
@@ -1118,6 +1196,7 @@ describe("Secure Share Server Endpoints", () => {
     assert.strictEqual(joinExpiredJson.ended, true);
 
     const expiredId4 = "OLDEX4";
+    const expiredToken4 = "tok-expired-4";
     await storage.createShareSession({
       id: expiredId4,
       sku: "RE-VRC-26-4444",
@@ -1125,11 +1204,22 @@ describe("Secure Share Server Endpoints", () => {
       adminRefereeName: "Old Host 4",
       createdAt: thirtyOneDaysAgo,
       updatedAt: thirtyOneDaysAgo,
-      participants: [{ deviceId: "dev-old-4", refereeName: "Old Host 4", role: "admin", joinedAt: thirtyOneDaysAgo }],
+      participants: [
+        {
+          deviceId: "dev-old-4",
+          refereeName: "Old Host 4",
+          role: "admin",
+          joinedAt: thirtyOneDaysAgo,
+          tokenHash: await hashSessionToken(expiredToken4),
+        },
+      ],
     });
     const leaveExpiredRes = await app.request("/api/share/leave", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${expiredToken4}`,
+      },
       body: JSON.stringify({ shareId: expiredId4, deviceId: "dev-old-4" }),
     });
     assert.strictEqual(leaveExpiredRes.status, 200);
@@ -1216,7 +1306,7 @@ describe("Secure Share Server Endpoints", () => {
       }),
     });
     assert.strictEqual(createRes.status, 200);
-    const { session } = await createRes.json();
+    const { session, sessionToken: adminToken } = await createRes.json();
     assert.strictEqual(session.escalateToDqThreshold, 4);
 
     // Member joins and receives threshold
@@ -1231,6 +1321,7 @@ describe("Secure Share Server Endpoints", () => {
     });
     assert.strictEqual(joinRes.status, 200);
     const joinJson = await joinRes.json();
+    const bobToken = joinJson.sessionToken;
     assert.strictEqual(joinJson.session.escalateToDqThreshold, 4);
 
     // Validation errors on update-settings
@@ -1243,7 +1334,7 @@ describe("Secure Share Server Endpoints", () => {
 
     const invalidUpdateRes = await app.request("/api/share/update-settings", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
       body: JSON.stringify({
         shareId: session.id,
         adminDeviceId: "dev-admin-1",
@@ -1255,7 +1346,7 @@ describe("Secure Share Server Endpoints", () => {
     // Unknown shareId -> 404
     const notFoundRes = await app.request("/api/share/update-settings", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
       body: JSON.stringify({
         shareId: "NOPE99",
         adminDeviceId: "dev-admin-1",
@@ -1267,7 +1358,7 @@ describe("Secure Share Server Endpoints", () => {
     // Non-admin member rejected -> 403 and value unchanged
     const memberRes = await app.request("/api/share/update-settings", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${bobToken}` },
       body: JSON.stringify({
         shareId: session.id,
         adminDeviceId: "dev-member-2",
@@ -1280,7 +1371,7 @@ describe("Secure Share Server Endpoints", () => {
     // Outsider rejected -> 403
     const outsiderRes = await app.request("/api/share/update-settings", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${bobToken}` },
       body: JSON.stringify({
         shareId: session.id,
         adminDeviceId: "dev-outsider",
@@ -1293,7 +1384,7 @@ describe("Secure Share Server Endpoints", () => {
     const prevUpdatedAt = session.updatedAt;
     const adminUpdateRes = await app.request("/api/share/update-settings", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
       body: JSON.stringify({
         shareId: session.id.toLowerCase(),
         adminDeviceId: "dev-admin-1",
@@ -1307,7 +1398,9 @@ describe("Secure Share Server Endpoints", () => {
     assert.ok(adminUpdateJson.session.updatedAt >= prevUpdatedAt);
 
     // Status reflects updated value
-    const statusRes = await app.request(`/api/share/status?shareId=${session.id}&deviceId=dev-member-2`);
+    const statusRes = await app.request(`/api/share/status?shareId=${session.id}&deviceId=dev-member-2`, {
+      headers: { Authorization: `Bearer ${bobToken}` },
+    });
     assert.strictEqual(statusRes.status, 200);
     const statusJson = await statusRes.json();
     assert.strictEqual(statusJson.session.escalateToDqThreshold, 5);
@@ -1315,7 +1408,7 @@ describe("Secure Share Server Endpoints", () => {
     // Authorized admin turns it Off (0)
     const offUpdateRes = await app.request("/api/share/update-settings", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
       body: JSON.stringify({
         shareId: session.id,
         adminDeviceId: "dev-admin-1",
@@ -1331,7 +1424,7 @@ describe("Secure Share Server Endpoints", () => {
     stored.updatedAt = Date.now() - 31 * 24 * 60 * 60 * 1000;
     const expiredRes = await app.request("/api/share/update-settings", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
       body: JSON.stringify({
         shareId: session.id,
         adminDeviceId: "dev-admin-1",
@@ -1409,26 +1502,32 @@ describe("Secure Share Server Endpoints", () => {
         adminRefereeName: "Alice",
       }),
     });
-    const { session } = await createRes.json();
+    const { session, sessionToken: aliceToken } = await createRes.json();
 
-    await app.request("/api/share/join", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        shareId: session.id,
-        deviceId: "dev-bob",
-        refereeName: "Bob",
-      }),
-    });
-    await app.request("/api/share/join", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        shareId: session.id,
-        deviceId: "dev-carol",
-        refereeName: "Carol",
-      }),
-    });
+    const bobJoin = await (
+      await app.request("/api/share/join", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          shareId: session.id,
+          deviceId: "dev-bob",
+          refereeName: "Bob",
+        }),
+      })
+    ).json();
+    const bobToken = bobJoin.sessionToken;
+    const carolJoin = await (
+      await app.request("/api/share/join", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          shareId: session.id,
+          deviceId: "dev-carol",
+          refereeName: "Carol",
+        }),
+      })
+    ).json();
+    const carolToken = carolJoin.sessionToken;
 
     // Ensure deterministic joinedAt ordering: Alice < Bob < Carol
     const seeded = await storage.getShareSession(session.id);
@@ -1444,7 +1543,7 @@ describe("Secure Share Server Endpoints", () => {
       (
         await app.request("/api/share/update-role", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceToken}` },
           body: JSON.stringify({
             shareId: session.id,
             adminDeviceId: "dev-alice",
@@ -1460,7 +1559,7 @@ describe("Secure Share Server Endpoints", () => {
       (
         await app.request("/api/share/update-role", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceToken}` },
           body: JSON.stringify({
             shareId: session.id,
             adminDeviceId: "dev-alice",
@@ -1477,7 +1576,7 @@ describe("Secure Share Server Endpoints", () => {
       (
         await app.request("/api/share/update-role", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceToken}` },
           body: JSON.stringify({
             shareId: "NOPE99",
             adminDeviceId: "dev-alice",
@@ -1494,7 +1593,7 @@ describe("Secure Share Server Endpoints", () => {
       (
         await app.request("/api/share/update-role", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${bobToken}` },
           body: JSON.stringify({
             shareId: session.id,
             adminDeviceId: "dev-bob",
@@ -1511,7 +1610,7 @@ describe("Secure Share Server Endpoints", () => {
       (
         await app.request("/api/share/update-role", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceToken}` },
           body: JSON.stringify({
             shareId: session.id,
             adminDeviceId: "dev-alice",
@@ -1526,7 +1625,7 @@ describe("Secure Share Server Endpoints", () => {
     // Demoting last remaining admin -> 400 CANNOT_DEMOTE_LAST_ADMIN
     const lastAdminRes = await app.request("/api/share/update-role", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceToken}` },
       body: JSON.stringify({
         shareId: session.id,
         adminDeviceId: "dev-alice",
@@ -1540,7 +1639,7 @@ describe("Secure Share Server Endpoints", () => {
     // Promote Carol first, then Bob (Carol has later joinedAt=3000 than Bob=2000)
     const promoteCarolRes = await app.request("/api/share/update-role", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceToken}` },
       body: JSON.stringify({
         shareId: session.id.toLowerCase(),
         adminDeviceId: "dev-alice",
@@ -1560,7 +1659,7 @@ describe("Secure Share Server Endpoints", () => {
 
     const promoteBobRes = await app.request("/api/share/update-role", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${carolToken}` },
       body: JSON.stringify({
         shareId: session.id,
         adminDeviceId: "dev-carol",
@@ -1573,7 +1672,7 @@ describe("Secure Share Server Endpoints", () => {
     // Primary admin Alice steps down (self-demotes) -> adminDeviceId rolls over to earliest remaining admin (Bob)
     const demoteSelfRes = await app.request("/api/share/update-role", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceToken}` },
       body: JSON.stringify({
         shareId: session.id,
         adminDeviceId: "dev-alice",
@@ -1597,7 +1696,7 @@ describe("Secure Share Server Endpoints", () => {
     // Demoted Alice can no longer change roles -> 403
     const aliceDemotedRes = await app.request("/api/share/update-role", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceToken}` },
       body: JSON.stringify({
         shareId: session.id,
         adminDeviceId: "dev-alice",
@@ -1610,7 +1709,7 @@ describe("Secure Share Server Endpoints", () => {
     // Carol demotes Bob -> rolls over to Carol
     const demoteBobRes = await app.request("/api/share/update-role", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${carolToken}` },
       body: JSON.stringify({
         shareId: session.id,
         adminDeviceId: "dev-carol",
@@ -1627,7 +1726,7 @@ describe("Secure Share Server Endpoints", () => {
     current.updatedAt = Date.now() - 31 * 24 * 60 * 60 * 1000;
     const expiredRes = await app.request("/api/share/update-role", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${carolToken}` },
       body: JSON.stringify({
         shareId: session.id,
         adminDeviceId: "dev-carol",
@@ -1654,17 +1753,20 @@ describe("Secure Share Server Endpoints", () => {
         adminRefereeName: "Alice",
       }),
     });
-    const { session } = await createRes.json();
+    const { session, sessionToken: aliceToken } = await createRes.json();
 
-    await app.request("/api/share/join", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        shareId: session.id,
-        deviceId: "dev-bob",
-        refereeName: "Bob",
-      }),
-    });
+    const bobJoin = await (
+      await app.request("/api/share/join", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          shareId: session.id,
+          deviceId: "dev-bob",
+          refereeName: "Bob",
+        }),
+      })
+    ).json();
+    const bobToken = bobJoin.sessionToken;
     await app.request("/api/share/join", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1678,7 +1780,7 @@ describe("Secure Share Server Endpoints", () => {
     // Promote Bob to admin
     const promoteRes = await app.request("/api/share/update-role", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceToken}` },
       body: JSON.stringify({
         shareId: session.id,
         adminDeviceId: "dev-alice",
@@ -1688,10 +1790,10 @@ describe("Secure Share Server Endpoints", () => {
     });
     assert.strictEqual(promoteRes.status, 200);
 
-    // Promoted Bob rejoins with a new name -> preserves admin role
+    // Promoted Bob rejoins with a new name and valid token -> preserves admin role
     const rejoinRes = await app.request("/api/share/join", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${bobToken}` },
       body: JSON.stringify({
         shareId: session.id,
         deviceId: "dev-bob",
@@ -1706,10 +1808,10 @@ describe("Secure Share Server Endpoints", () => {
     assert.strictEqual(bobAfterRejoin.role, "admin");
     assert.strictEqual(bobAfterRejoin.refereeName, "Bob Co-Head");
 
-    // Promoted Bob calls /api/share/create for same SKU -> returns existing session (isExisting: true)
+    // Promoted Bob calls /api/share/create for same SKU with his token -> returns existing session (isExisting: true)
     const bobCreateRes = await app.request("/api/share/create", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${bobToken}` },
       body: JSON.stringify({
         sku: "RE-VRC-26-CAP",
         adminDeviceId: "dev-bob",
@@ -1722,7 +1824,7 @@ describe("Secure Share Server Endpoints", () => {
     // Promoted Bob can rename Carol by shareId and by sku
     const renameByShareRes = await app.request("/api/share/update-name", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${bobToken}` },
       body: JSON.stringify({
         shareId: session.id,
         adminDeviceId: "dev-bob",
@@ -1734,7 +1836,7 @@ describe("Secure Share Server Endpoints", () => {
 
     const renameBySkuRes = await app.request("/api/share/update-name", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${bobToken}` },
       body: JSON.stringify({
         sku: "RE-VRC-26-CAP",
         adminDeviceId: "dev-bob",
@@ -1747,7 +1849,7 @@ describe("Secure Share Server Endpoints", () => {
     // Promoted Bob can update settings
     const settingsRes = await app.request("/api/share/update-settings", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${bobToken}` },
       body: JSON.stringify({
         shareId: session.id,
         adminDeviceId: "dev-bob",
@@ -1760,7 +1862,7 @@ describe("Secure Share Server Endpoints", () => {
     // Promoted Bob cannot remove himself via remove-participant -> 400
     const selfKickRes = await app.request("/api/share/remove-participant", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${bobToken}` },
       body: JSON.stringify({
         shareId: session.id,
         adminDeviceId: "dev-bob",
@@ -1772,7 +1874,7 @@ describe("Secure Share Server Endpoints", () => {
     // Promoted Bob can remove member Carol
     const kickCarolRes = await app.request("/api/share/remove-participant", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${bobToken}` },
       body: JSON.stringify({
         shareId: session.id,
         adminDeviceId: "dev-bob",
@@ -1784,7 +1886,7 @@ describe("Secure Share Server Endpoints", () => {
     // Promoted Bob can remove original primary admin Alice -> rolls over primary admin to Bob
     const kickAliceRes = await app.request("/api/share/remove-participant", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${bobToken}` },
       body: JSON.stringify({
         shareId: session.id,
         adminDeviceId: "dev-bob",
@@ -1796,21 +1898,26 @@ describe("Secure Share Server Endpoints", () => {
     assert.strictEqual(kickAliceJson.session.adminDeviceId, "dev-bob");
     assert.strictEqual(kickAliceJson.session.adminRefereeName, "Bob Co-Head");
 
-    // Re-add Alice as member and verify demoted/member privileges are denied (403 / 409)
-    await app.request("/api/share/join", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        shareId: session.id,
-        deviceId: "dev-alice",
-        refereeName: "Alice Returning",
-      }),
-    });
+    // Re-add Alice as member (she gets a new token after being removed) and verify member privileges are denied (403 / 409)
+    const aliceRejoin = await (
+      await app.request("/api/share/join", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          shareId: session.id,
+          deviceId: "dev-alice",
+          refereeName: "Alice Returning",
+        }),
+      })
+    ).json();
+    const aliceMemberToken = aliceRejoin.sessionToken;
+    assert.notStrictEqual(aliceMemberToken, aliceToken);
+
     assert.strictEqual(
       (
         await app.request("/api/share/create", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceMemberToken}` },
           body: JSON.stringify({
             sku: "RE-VRC-26-CAP",
             adminDeviceId: "dev-alice",
@@ -1824,7 +1931,7 @@ describe("Secure Share Server Endpoints", () => {
       (
         await app.request("/api/share/update-settings", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceMemberToken}` },
           body: JSON.stringify({
             shareId: session.id,
             adminDeviceId: "dev-alice",
@@ -1838,7 +1945,7 @@ describe("Secure Share Server Endpoints", () => {
       (
         await app.request("/api/share/update-name", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceMemberToken}` },
           body: JSON.stringify({
             shareId: session.id,
             adminDeviceId: "dev-alice",
@@ -1853,7 +1960,7 @@ describe("Secure Share Server Endpoints", () => {
       (
         await app.request("/api/share/remove-participant", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceMemberToken}` },
           body: JSON.stringify({
             shareId: session.id,
             adminDeviceId: "dev-alice",
@@ -1878,23 +1985,29 @@ describe("Secure Share Server Endpoints", () => {
         adminRefereeName: "Alice",
       }),
     });
-    const { session } = await createRes.json();
+    const { session, sessionToken: aliceToken } = await createRes.json();
 
     await app.request("/api/share/join", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ shareId: session.id, deviceId: "dev-bob", refereeName: "Bob" }),
     });
-    await app.request("/api/share/join", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ shareId: session.id, deviceId: "dev-carol", refereeName: "Carol" }),
-    });
-    await app.request("/api/share/join", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ shareId: session.id, deviceId: "dev-dave", refereeName: "Dave" }),
-    });
+    const carolJoin = await (
+      await app.request("/api/share/join", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ shareId: session.id, deviceId: "dev-carol", refereeName: "Carol" }),
+      })
+    ).json();
+    const carolToken = carolJoin.sessionToken;
+    const daveJoin = await (
+      await app.request("/api/share/join", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ shareId: session.id, deviceId: "dev-dave", refereeName: "Dave" }),
+      })
+    ).json();
+    const daveToken = daveJoin.sessionToken;
 
     const seeded = await storage.getShareSession(session.id);
     assert.ok(seeded);
@@ -1905,7 +2018,7 @@ describe("Secure Share Server Endpoints", () => {
 
     await app.request("/api/share/update-role", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceToken}` },
       body: JSON.stringify({
         shareId: session.id,
         adminDeviceId: "dev-alice",
@@ -1915,7 +2028,7 @@ describe("Secure Share Server Endpoints", () => {
     });
     await app.request("/api/share/update-role", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceToken}` },
       body: JSON.stringify({
         shareId: session.id,
         adminDeviceId: "dev-alice",
@@ -1927,7 +2040,7 @@ describe("Secure Share Server Endpoints", () => {
     // Primary admin Alice leaves -> succeeds, rolls over to earliest remaining admin (Carol)
     const aliceLeaveRes = await app.request("/api/share/leave", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceToken}` },
       body: JSON.stringify({ shareId: session.id.toLowerCase(), deviceId: " dev-alice " }),
     });
     assert.strictEqual(aliceLeaveRes.status, 200);
@@ -1940,7 +2053,7 @@ describe("Secure Share Server Endpoints", () => {
     // Secondary admin Dave leaves -> succeeds, primary admin remains Carol
     const daveLeaveRes = await app.request("/api/share/leave", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${daveToken}` },
       body: JSON.stringify({ shareId: session.id, deviceId: "dev-dave" }),
     });
     assert.strictEqual(daveLeaveRes.status, 200);
@@ -1949,7 +2062,7 @@ describe("Secure Share Server Endpoints", () => {
     // Now Carol is the last remaining admin while member Bob is still connected -> blocked
     const carolLeaveRes = await app.request("/api/share/leave", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${carolToken}` },
       body: JSON.stringify({ shareId: session.id, deviceId: "dev-carol" }),
     });
     assert.strictEqual(carolLeaveRes.status, 400);
@@ -1970,25 +2083,31 @@ describe("Secure Share Server Endpoints", () => {
         adminRefereeName: "Alice",
       }),
     });
-    const { session } = await createRes.json();
+    const { session, sessionToken: aliceToken } = await createRes.json();
 
-    await app.request("/api/share/join", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ shareId: session.id, deviceId: "dev-bob", refereeName: "Bob" }),
-    });
-    await app.request("/api/share/join", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ shareId: session.id, deviceId: "dev-carol", refereeName: "Carol" }),
-    });
+    const bobJoin = await (
+      await app.request("/api/share/join", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ shareId: session.id, deviceId: "dev-bob", refereeName: "Bob" }),
+      })
+    ).json();
+    const bobToken = bobJoin.sessionToken;
+    const carolJoin = await (
+      await app.request("/api/share/join", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ shareId: session.id, deviceId: "dev-carol", refereeName: "Carol" }),
+      })
+    ).json();
+    const carolToken = carolJoin.sessionToken;
 
     // Missing fields -> 400
     assert.strictEqual(
       (
         await app.request("/api/share/transfer-admin", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceToken}` },
           body: JSON.stringify({ shareId: session.id, adminDeviceId: "dev-alice" }),
         })
       ).status,
@@ -1998,7 +2117,7 @@ describe("Secure Share Server Endpoints", () => {
     // Self transfer -> 400 CANNOT_TRANSFER_ADMIN_TO_SELF
     const selfRes = await app.request("/api/share/transfer-admin", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceToken}` },
       body: JSON.stringify({
         shareId: session.id,
         adminDeviceId: "dev-alice",
@@ -2013,7 +2132,7 @@ describe("Secure Share Server Endpoints", () => {
       (
         await app.request("/api/share/transfer-admin", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceToken}` },
           body: JSON.stringify({
             shareId: "NOPE99",
             adminDeviceId: "dev-alice",
@@ -2029,7 +2148,7 @@ describe("Secure Share Server Endpoints", () => {
       (
         await app.request("/api/share/transfer-admin", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${bobToken}` },
           body: JSON.stringify({
             shareId: session.id,
             adminDeviceId: "dev-bob",
@@ -2045,7 +2164,7 @@ describe("Secure Share Server Endpoints", () => {
       (
         await app.request("/api/share/transfer-admin", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceToken}` },
           body: JSON.stringify({
             shareId: session.id,
             adminDeviceId: "dev-alice",
@@ -2059,7 +2178,7 @@ describe("Secure Share Server Endpoints", () => {
     // Promote Carol as co-admin first
     await app.request("/api/share/update-role", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceToken}` },
       body: JSON.stringify({
         shareId: session.id,
         adminDeviceId: "dev-alice",
@@ -2071,7 +2190,7 @@ describe("Secure Share Server Endpoints", () => {
     // Primary Alice transfers to member Bob -> Bob becomes primary admin, Alice becomes member, Carol stays admin
     const xferRes = await app.request("/api/share/transfer-admin", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceToken}` },
       body: JSON.stringify({
         shareId: session.id.toLowerCase(),
         adminDeviceId: "dev-alice",
@@ -2099,7 +2218,7 @@ describe("Secure Share Server Endpoints", () => {
     // Secondary admin Carol transfers to member Alice -> Alice becomes admin, Carol becomes member, primary stays Bob
     const xfer2Res = await app.request("/api/share/transfer-admin", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${carolToken}` },
       body: JSON.stringify({
         shareId: session.id,
         adminDeviceId: "dev-carol",
@@ -2123,7 +2242,7 @@ describe("Secure Share Server Endpoints", () => {
       (
         await app.request("/api/share/update-settings", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${carolToken}` },
           body: JSON.stringify({
             shareId: session.id,
             adminDeviceId: "dev-carol",
@@ -2135,19 +2254,19 @@ describe("Secure Share Server Endpoints", () => {
     );
     const carolLeaveRes = await app.request("/api/share/leave", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${carolToken}` },
       body: JSON.stringify({ shareId: session.id, deviceId: "dev-carol" }),
     });
     assert.strictEqual(carolLeaveRes.status, 200);
     assert.strictEqual((await carolLeaveRes.json()).deleted, false);
 
-    // Alice transfers back to no one? No, verify expired session returns 410
+    // Expired session returns 410
     const current = await storage.getShareSession(session.id);
     assert.ok(current);
     current.updatedAt = Date.now() - 31 * 24 * 60 * 60 * 1000;
     const expiredRes = await app.request("/api/share/transfer-admin", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${bobToken}` },
       body: JSON.stringify({
         shareId: session.id,
         adminDeviceId: "dev-bob",
@@ -2178,6 +2297,7 @@ describe("Secure Share Server Endpoints", () => {
       })
     ).json();
     const shareA = createA.session.id;
+    const aliceToken = createA.sessionToken;
 
     // Sibling session on same SKU must remain untouched
     const createB = await (
@@ -2193,12 +2313,16 @@ describe("Secure Share Server Endpoints", () => {
       })
     ).json();
     const shareB = createB.session.id;
+    const eveToken = createB.sessionToken;
 
-    await app.request("/api/share/join", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ shareId: shareA, deviceId: "dev-bob", refereeName: "Bob" }),
-    });
+    const bobJoin = await (
+      await app.request("/api/share/join", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ shareId: shareA, deviceId: "dev-bob", refereeName: "Bob" }),
+      })
+    ).json();
+    const bobToken = bobJoin.sessionToken;
     await app.request("/api/share/join", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -2288,7 +2412,7 @@ describe("Secure Share Server Endpoints", () => {
       (
         await app.request("/api/share/close", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceToken}` },
           body: JSON.stringify({ shareId: "NOPE99", adminDeviceId: "dev-alice" }),
         })
       ).status,
@@ -2300,7 +2424,7 @@ describe("Secure Share Server Endpoints", () => {
       (
         await app.request("/api/share/close", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${bobToken}` },
           body: JSON.stringify({ shareId: shareA, adminDeviceId: "dev-bob" }),
         })
       ).status,
@@ -2310,7 +2434,7 @@ describe("Secure Share Server Endpoints", () => {
     // Promote Bob and verify promoted co-admin can close session A in one step while Carol is still connected
     await app.request("/api/share/update-role", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceToken}` },
       body: JSON.stringify({
         shareId: shareA,
         adminDeviceId: "dev-alice",
@@ -2321,7 +2445,7 @@ describe("Secure Share Server Endpoints", () => {
 
     const closeRes = await app.request("/api/share/close", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${bobToken}` },
       body: JSON.stringify({ shareId: shareA.toLowerCase(), adminDeviceId: "dev-bob" }),
     });
     assert.strictEqual(closeRes.status, 200);
@@ -2348,7 +2472,7 @@ describe("Secure Share Server Endpoints", () => {
       .run(Date.now() - 31 * 24 * 60 * 60 * 1000, shareB);
     const expiredCloseRes = await app.request("/api/share/close", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${eveToken}` },
       body: JSON.stringify({ shareId: shareB, adminDeviceId: "dev-eve" }),
     });
     assert.strictEqual(expiredCloseRes.status, 410);
@@ -2527,5 +2651,460 @@ describe("Secure Share Server Endpoints", () => {
 
     assert.strictEqual(res.status, 500);
     assert.strictEqual(createCalls, 1);
+  });
+});
+
+describe("Share Session Authorization Hardening & Migration (Issue #10)", () => {
+  it("resolveShareAuthMode defaults to compat and accepts strict case-insensitively", () => {
+    assert.strictEqual(resolveShareAuthMode(undefined), "compat");
+    assert.strictEqual(resolveShareAuthMode(""), "compat");
+    assert.strictEqual(resolveShareAuthMode("compat"), "compat");
+    assert.strictEqual(resolveShareAuthMode("invalid"), "compat");
+    assert.strictEqual(resolveShareAuthMode("strict"), "strict");
+    assert.strictEqual(resolveShareAuthMode("  STRICT  "), "strict");
+  });
+
+  it("GET /api/share/status enforces membership and never leaks session or adminDeviceId to unauthenticated or removed callers", async () => {
+    const storage = new LocalSqliteAdapter(":memory:");
+    await storage.init();
+    const app = createSyncApp(storage, undefined, { shareAuthMode: "strict" });
+
+    const createJson = await (
+      await app.request("/api/share/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sku: "RE-VRC-26-SEC1",
+          adminDeviceId: "dev-alice",
+          adminRefereeName: "Alice",
+        }),
+      })
+    ).json();
+    const shareId = createJson.session.id as string;
+    const aliceToken = createJson.sessionToken as string;
+
+    const joinJson = await (
+      await app.request("/api/share/join", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          shareId,
+          deviceId: "dev-bob",
+          refereeName: "Bob",
+        }),
+      })
+    ).json();
+    const bobToken = joinJson.sessionToken as string;
+
+    // Missing deviceId and token -> 400
+    const missingRes = await app.request(`/api/share/status?shareId=${shareId}`);
+    assert.strictEqual(missingRes.status, 400);
+    assert.strictEqual((await missingRes.json()).session, undefined);
+
+    // Outsider knowing shareId and even guessing admin deviceId without token -> 401, no session
+    const unauthAdminRes = await app.request(
+      `/api/share/status?shareId=${shareId}&deviceId=dev-alice`
+    );
+    assert.strictEqual(unauthAdminRes.status, 401);
+    const unauthAdminJson = await unauthAdminRes.json();
+    assert.strictEqual(unauthAdminJson.session, undefined);
+    assert.strictEqual(unauthAdminJson.adminDeviceId, undefined);
+    assert.strictEqual(unauthAdminJson.code, "SESSION_TOKEN_REQUIRED");
+
+    // Wrong token -> 401, no session
+    const badTokenRes = await app.request(
+      `/api/share/status?shareId=${shareId}&deviceId=dev-bob`,
+      { headers: { Authorization: "Bearer not-a-valid-token" } }
+    );
+    assert.strictEqual(badTokenRes.status, 401);
+    assert.strictEqual((await badTokenRes.json()).session, undefined);
+
+    // Active member with valid token (with and without deviceId query param) -> 200
+    const bobStatusRes = await app.request(
+      `/api/share/status?shareId=${shareId}&deviceId=dev-bob`,
+      { headers: { Authorization: `Bearer ${bobToken}` } }
+    );
+    assert.strictEqual(bobStatusRes.status, 200);
+    const bobStatusJson = await bobStatusRes.json();
+    assert.strictEqual(bobStatusJson.isParticipant, true);
+    assert.strictEqual(bobStatusJson.role, "member");
+    assert.ok(bobStatusJson.session);
+
+    const tokenOnlyStatusRes = await app.request(`/api/share/status?shareId=${shareId}`, {
+      headers: { Authorization: `Bearer ${aliceToken}` },
+    });
+    assert.strictEqual(tokenOnlyStatusRes.status, 200);
+    const tokenOnlyJson = await tokenOnlyStatusRes.json();
+    assert.strictEqual(tokenOnlyJson.isParticipant, true);
+    assert.strictEqual(tokenOnlyJson.role, "admin");
+
+    // Admin removes Bob -> Bob polling with his old token gets 403 { isParticipant: false } without session
+    const kickRes = await app.request("/api/share/remove-participant", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceToken}` },
+      body: JSON.stringify({ shareId, targetDeviceId: "dev-bob" }),
+    });
+    assert.strictEqual(kickRes.status, 200);
+
+    const kickedStatusRes = await app.request(
+      `/api/share/status?shareId=${shareId}&deviceId=dev-bob`,
+      { headers: { Authorization: `Bearer ${bobToken}` } }
+    );
+    assert.strictEqual(kickedStatusRes.status, 403);
+    const kickedStatusJson = await kickedStatusRes.json();
+    assert.strictEqual(kickedStatusJson.isParticipant, false);
+    assert.strictEqual(kickedStatusJson.session, undefined);
+  });
+
+  it("stores only SHA-256 tokenHash in storage, strips tokenHash from responses, and accepts all 4 transports", async () => {
+    const storage = new LocalSqliteAdapter(":memory:");
+    await storage.init();
+    const app = createSyncApp(storage);
+
+    const createJson = await (
+      await app.request("/api/share/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sku: "RE-VRC-26-HASH",
+          adminDeviceId: "dev-alice",
+          adminRefereeName: "Alice",
+        }),
+      })
+    ).json();
+    const shareId = createJson.session.id as string;
+    const aliceToken = createJson.sessionToken as string;
+    assert.ok(typeof aliceToken === "string" && aliceToken.length >= 40);
+    assert.strictEqual(createJson.session.participants[0].tokenHash, undefined);
+    assert.strictEqual("tokenHash" in createJson.session.participants[0], false);
+
+    // Storage holds only SHA-256 digest, never raw token
+    const stored = await storage.getShareSession(shareId);
+    assert.ok(stored);
+    const storedHash = stored.participants[0].tokenHash;
+    assert.strictEqual(storedHash, await hashSessionToken(aliceToken));
+    assert.notStrictEqual(storedHash, aliceToken);
+
+    // Join response strips tokenHash too
+    const joinJson = await (
+      await app.request("/api/share/join", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ shareId, deviceId: "dev-bob", refereeName: "Bob" }),
+      })
+    ).json();
+    for (const p of joinJson.session.participants) {
+      assert.strictEqual("tokenHash" in p, false);
+    }
+    const bobToken = joinJson.sessionToken as string;
+
+    // 1. Authorization: Bearer header
+    assert.strictEqual(
+      (
+        await app.request(`/api/share/status?shareId=${shareId}&deviceId=dev-alice`, {
+          headers: { Authorization: `Bearer ${aliceToken}` },
+        })
+      ).status,
+      200
+    );
+
+    // 2. X-Share-Token header
+    assert.strictEqual(
+      (
+        await app.request(`/api/share/status?shareId=${shareId}&deviceId=dev-alice`, {
+          headers: { "X-Share-Token": aliceToken },
+        })
+      ).status,
+      200
+    );
+
+    // 3. JSON body sessionToken
+    assert.strictEqual(
+      (
+        await app.request("/api/share/update-name", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            shareId,
+            deviceId: "dev-bob",
+            refereeName: "Bob Body Token",
+            sessionToken: bobToken,
+          }),
+        })
+      ).status,
+      200
+    );
+
+    // 4. Query param ?sessionToken=
+    assert.strictEqual(
+      (
+        await app.request(
+          `/api/share/status?shareId=${shareId}&deviceId=dev-bob&sessionToken=${encodeURIComponent(bobToken)}`
+        )
+      ).status,
+      200
+    );
+  });
+
+  it("blocks session members from impersonating admins or spoofing other participants", async () => {
+    const storage = new LocalSqliteAdapter(":memory:");
+    await storage.init();
+    const app = createSyncApp(storage, undefined, { shareAuthMode: "strict" });
+
+    const createJson = await (
+      await app.request("/api/share/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sku: "RE-VRC-26-IMP",
+          adminDeviceId: "dev-alice",
+          adminRefereeName: "Alice",
+        }),
+      })
+    ).json();
+    const shareId = createJson.session.id as string;
+    const aliceToken = createJson.sessionToken as string;
+
+    const bobJoin = await (
+      await app.request("/api/share/join", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ shareId, deviceId: "dev-bob", refereeName: "Bob" }),
+      })
+    ).json();
+    const bobToken = bobJoin.sessionToken as string;
+
+    const carolJoin = await (
+      await app.request("/api/share/join", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ shareId, deviceId: "dev-carol", refereeName: "Carol" }),
+      })
+    ).json();
+    const carolToken = carolJoin.sessionToken as string;
+
+    // Bob knows adminDeviceId ("dev-alice") but uses his own token -> 403 on all admin routes
+    const adminAttacks = [
+      {
+        path: "/api/share/remove-participant",
+        body: { shareId, adminDeviceId: "dev-alice", targetDeviceId: "dev-carol" },
+      },
+      {
+        path: "/api/share/update-name",
+        body: { shareId, adminDeviceId: "dev-alice", deviceId: "dev-carol", refereeName: "Pwned" },
+      },
+      {
+        path: "/api/share/update-settings",
+        body: { shareId, adminDeviceId: "dev-alice", escalateToDqThreshold: 2 },
+      },
+      {
+        path: "/api/share/update-role",
+        body: { shareId, adminDeviceId: "dev-alice", targetDeviceId: "dev-bob", role: "admin" },
+      },
+      {
+        path: "/api/share/transfer-admin",
+        body: { shareId, adminDeviceId: "dev-alice", newAdminDeviceId: "dev-bob" },
+      },
+      {
+        path: "/api/share/close",
+        body: { shareId, adminDeviceId: "dev-alice" },
+      },
+    ];
+    for (const attack of adminAttacks) {
+      const res = await app.request(attack.path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${bobToken}` },
+        body: JSON.stringify(attack.body),
+      });
+      assert.strictEqual(res.status, 403, `${attack.path} must reject spoofed adminDeviceId`);
+
+      // No token at all -> 401
+      const noTokRes = await app.request(attack.path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(attack.body),
+      });
+      assert.strictEqual(noTokRes.status, 401, `${attack.path} must require token`);
+    }
+
+    // Bob cannot rename Carol without adminDeviceId either -> 403
+    const renameOther = await app.request("/api/share/update-name", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${bobToken}` },
+      body: JSON.stringify({ shareId, deviceId: "dev-carol", refereeName: "Hijacked" }),
+    });
+    assert.strictEqual(renameOther.status, 403);
+
+    // Bob cannot leave on behalf of Carol -> 403
+    const leaveOther = await app.request("/api/share/leave", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${bobToken}` },
+      body: JSON.stringify({ shareId, deviceId: "dev-carol" }),
+    });
+    assert.strictEqual(leaveOther.status, 403);
+
+    // Bob/outsider cannot rejoin using Alice's deviceId to steal or overwrite admin token -> 403
+    const hijackJoinNoTok = await app.request("/api/share/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ shareId, deviceId: "dev-alice", refereeName: "Fake Alice" }),
+    });
+    assert.strictEqual(hijackJoinNoTok.status, 403);
+
+    const hijackJoinBobTok = await app.request("/api/share/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${bobToken}` },
+      body: JSON.stringify({ shareId, deviceId: "dev-alice", refereeName: "Fake Alice" }),
+    });
+    assert.strictEqual(hijackJoinBobTok.status, 403);
+
+    // Outsider cannot hijack /api/share/create isExisting by guessing SKU + adminDeviceId -> 409 without session
+    const hijackCreate = await app.request("/api/share/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sku: "RE-VRC-26-IMP",
+        adminDeviceId: "dev-alice",
+        adminRefereeName: "Fake Alice",
+      }),
+    });
+    assert.strictEqual(hijackCreate.status, 409);
+    const hijackCreateJson = await hijackCreate.json();
+    assert.strictEqual(hijackCreateJson.session, undefined);
+    assert.strictEqual(hijackCreateJson.sessionToken, undefined);
+
+    // Verify Carol's token is still valid and untouched
+    assert.strictEqual(
+      (
+        await app.request(`/api/share/status?shareId=${shareId}&deviceId=dev-carol`, {
+          headers: { Authorization: `Bearer ${carolToken}` },
+        })
+      ).status,
+      200
+    );
+
+    // Verify Alice's token is still valid and untouched
+    const aliceRejoin = await app.request("/api/share/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceToken}` },
+      body: JSON.stringify({ shareId, deviceId: "dev-alice", refereeName: "Alice Verified" }),
+    });
+    assert.strictEqual(aliceRejoin.status, 200);
+    const aliceRejoinJson = await aliceRejoin.json();
+    assert.strictEqual(aliceRejoinJson.sessionToken, aliceToken);
+  });
+
+  it("supports two-phase migration from compat mode to strict mode without breaking token-aware clients", async () => {
+    const storage = new LocalSqliteAdapter(":memory:");
+    await storage.init();
+
+    // Phase 1: default mode is compat
+    const compatApp = createSyncApp(storage, storage);
+
+    const createJson = await (
+      await compatApp.request("/api/share/create", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sku: "RE-VRC-26-MIG",
+          adminDeviceId: "dev-alice",
+          adminRefereeName: "Alice",
+        }),
+      })
+    ).json();
+    const shareId = createJson.session.id as string;
+    const aliceToken = createJson.sessionToken as string;
+
+    const bobJoinJson = await (
+      await compatApp.request("/api/share/join", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ shareId, deviceId: "dev-bob", refereeName: "Bob" }),
+      })
+    ).json();
+    const bobToken = bobJoinJson.sessionToken as string;
+
+    // Even in compat mode, GET /api/share/status blocks outsiders & omits session payload
+    const outsiderStatus = await compatApp.request(
+      `/api/share/status?shareId=${shareId}&deviceId=dev-outsider`
+    );
+    assert.strictEqual(outsiderStatus.status, 403);
+    const outsiderStatusJson = await outsiderStatus.json();
+    assert.strictEqual(outsiderStatusJson.isParticipant, false);
+    assert.strictEqual(outsiderStatusJson.session, undefined);
+
+    // Invalid supplied token is still rejected even in compat mode (never downgraded)
+    const badTokStatus = await compatApp.request(
+      `/api/share/status?shareId=${shareId}&deviceId=dev-alice`,
+      { headers: { Authorization: "Bearer invalid-tok" } }
+    );
+    assert.strictEqual(badTokStatus.status, 401);
+
+    // Legacy client omitting token works in compat mode and gets X-Share-Auth-Mode: compat
+    const legacyStatus = await compatApp.request(
+      `/api/share/status?shareId=${shareId}&deviceId=dev-bob`
+    );
+    assert.strictEqual(legacyStatus.status, 200);
+    assert.strictEqual(legacyStatus.headers.get("X-Share-Auth-Mode"), "compat");
+
+    const legacyRename = await compatApp.request("/api/share/update-name", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ shareId, deviceId: "dev-bob", refereeName: "Bob Legacy" }),
+    });
+    assert.strictEqual(legacyRename.status, 200);
+    assert.strictEqual(legacyRename.headers.get("X-Share-Auth-Mode"), "compat");
+
+    // Existing participant rejoin & create isExisting without token in compat NEVER mint/return sessionToken
+    const legacyRejoin = await compatApp.request("/api/share/join", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ shareId, deviceId: "dev-alice", refereeName: "Alice Legacy" }),
+    });
+    assert.strictEqual(legacyRejoin.status, 200);
+    assert.strictEqual(legacyRejoin.headers.get("X-Share-Auth-Mode"), "compat");
+    assert.strictEqual((await legacyRejoin.json()).sessionToken, undefined);
+
+    const legacyCreateExisting = await compatApp.request("/api/share/create", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sku: "RE-VRC-26-MIG",
+        adminDeviceId: "dev-alice",
+        adminRefereeName: "Alice Legacy",
+      }),
+    });
+    assert.strictEqual(legacyCreateExisting.status, 200);
+    assert.strictEqual(legacyCreateExisting.headers.get("X-Share-Auth-Mode"), "compat");
+    assert.strictEqual((await legacyCreateExisting.json()).sessionToken, undefined);
+
+    // Phase 2: switch to strict mode — legacy calls fail with 401, tokens minted during compat keep working!
+    const strictApp = createSyncApp(storage, storage, { shareAuthMode: "strict" });
+
+    assert.strictEqual(
+      (await strictApp.request(`/api/share/status?shareId=${shareId}&deviceId=dev-bob`)).status,
+      401
+    );
+
+    const aliceStrictStatus = await strictApp.request(
+      `/api/share/status?shareId=${shareId}&deviceId=dev-alice`,
+      { headers: { Authorization: `Bearer ${aliceToken}` } }
+    );
+    assert.strictEqual(aliceStrictStatus.status, 200);
+    assert.strictEqual(aliceStrictStatus.headers.get("X-Share-Auth-Mode"), null);
+
+    const bobStrictStatus = await strictApp.request(
+      `/api/share/status?shareId=${shareId}&deviceId=dev-bob`,
+      { headers: { Authorization: `Bearer ${bobToken}` } }
+    );
+    assert.strictEqual(bobStrictStatus.status, 200);
+
+    // Admin can still kick Bob using token minted during compat mode
+    const strictKick = await strictApp.request("/api/share/remove-participant", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceToken}` },
+      body: JSON.stringify({ shareId, targetDeviceId: "dev-bob" }),
+    });
+    assert.strictEqual(strictKick.status, 200);
   });
 });

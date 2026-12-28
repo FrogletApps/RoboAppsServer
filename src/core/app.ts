@@ -29,8 +29,18 @@ import {
   isSessionAdmin,
   isValidShareParticipantRole,
 } from "./share-roles.js";
+import {
+  authenticateShareParticipant,
+  constantTimeEqual,
+  extractSessionToken,
+  generateSessionToken,
+  hashSessionToken,
+  resolveShareAuthMode,
+  sanitizeShareSession,
+  type ShareAuthMode,
+} from "./share-auth.js";
 
-export { isSessionAdmin };
+export { isSessionAdmin, resolveShareAuthMode, type ShareAuthMode };
 
 const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -161,6 +171,7 @@ export interface AppEnv {
     SERVER_NAME?: string;
     PHOTO_RETENTION_DAYS?: string;
     SESSION_RETENTION_DAYS?: string;
+    SHARE_AUTH_MODE?: string;
     VEX_EVENTS_TOKEN?: string;
     VEX_API_KEY?: string;
     ALLOWED_ORIGINS?: string;
@@ -389,6 +400,8 @@ export interface SyncAppOptions {
   shareEvents?: ShareEventNotifier;
   generateShareCode?: () => string;
   maxShareCodeAttempts?: number;
+  shareAuthMode?: ShareAuthMode;
+  generateSessionToken?: () => string;
 }
 
 export function createSyncApp(
@@ -478,8 +491,15 @@ export function createSyncApp(
         return isAllowedOrigin(origin, envOrigins) ? origin : undefined;
       },
       allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-      allowHeaders: ["Content-Type", "Authorization", "X-Device-ID", "Cache-Control", "Pragma"],
-      exposeHeaders: ["X-Server-Version"],
+      allowHeaders: [
+        "Content-Type",
+        "Authorization",
+        "X-Device-ID",
+        "X-Share-Token",
+        "Cache-Control",
+        "Pragma",
+      ],
+      exposeHeaders: ["X-Server-Version", "X-Share-Auth-Mode"],
     });
     return corsHandler(c, next);
   });
@@ -667,10 +687,16 @@ export function createSyncApp(
     }
   });
 
+  function getShareAuthMode(env?: AppEnv["Bindings"]): ShareAuthMode {
+    return options?.shareAuthMode ?? resolveShareAuthMode(env?.SHARE_AUTH_MODE);
+  }
+
+  const nextSessionToken = options?.generateSessionToken ?? generateSessionToken;
+
   function withSessionExpiry(session: ShareSessionRecord, retentionDays: number): ShareSessionRecord {
     const safeDays = Math.max(1, retentionDays);
     return {
-      ...session,
+      ...sanitizeShareSession(session),
       expiresAt: session.updatedAt + safeDays * MS_PER_DAY,
     };
   }
@@ -751,15 +777,23 @@ export function createSyncApp(
     rawShareId: string | undefined,
     rawDeviceId: string | undefined,
     retentionDays: number = DEFAULT_SESSION_RETENTION_DAYS,
-    photoStore?: PhotoBlobStore
+    photoStore?: PhotoBlobStore,
+    rawToken?: string,
+    authMode: ShareAuthMode = "compat"
   ): Promise<
-    | { ok: true; shareId: string; deviceId: string }
-    | { ok: false; status: 400 | 403 | 404 | 410; error: string; expired?: boolean }
+    | { ok: true; shareId: string; deviceId: string; usedLegacyAuth: boolean }
+    | {
+        ok: false;
+        status: 400 | 401 | 403 | 404 | 410;
+        error: string;
+        code?: string;
+        expired?: boolean;
+      }
   > {
     const shareId = rawShareId?.trim().toUpperCase();
     const deviceId = rawDeviceId?.trim();
 
-    if (!shareId || !deviceId) {
+    if (!shareId || (!deviceId && !rawToken)) {
       return {
         ok: false,
         status: 400,
@@ -793,18 +827,27 @@ export function createSyncApp(
       };
     }
 
-    const isMember =
-      session.adminDeviceId === deviceId ||
-      session.participants.some((p) => p.deviceId === deviceId);
-    if (!isMember) {
+    const auth = await authenticateShareParticipant({
+      session,
+      claimedDeviceId: deviceId || undefined,
+      rawToken,
+      authMode,
+    });
+    if (!auth.ok) {
       return {
         ok: false,
-        status: 403,
-        error: "Device is not a member of this share session",
+        status: auth.status,
+        error: auth.error,
+        ...(auth.code ? { code: auth.code } : {}),
       };
     }
 
-    return { ok: true, shareId: session.id, deviceId };
+    return {
+      ok: true,
+      shareId: session.id,
+      deviceId: auth.deviceId,
+      usedLegacyAuth: auth.usedLegacyAuth,
+    };
   }
 
   // Fetch changes since a specific version
@@ -825,13 +868,20 @@ export function createSyncApp(
       c.req.query("shareId"),
       c.req.query("deviceId"),
       sessionRetentionDays,
-      photoStore
+      photoStore,
+      extractSessionToken(c.req),
+      getShareAuthMode(c.env)
     );
     if (!auth.ok) {
       return c.json(
-        auth.expired ? { error: auth.error, expired: true, ended: true } : { error: auth.error },
+        auth.expired
+          ? { error: auth.error, expired: true, ended: true }
+          : { error: auth.error, ...(auth.code ? { code: auth.code } : {}) },
         auth.status
       );
+    }
+    if (auth.usedLegacyAuth) {
+      c.header("X-Share-Auth-Mode", "compat");
     }
 
     const changes = await storage.getNotesSince(sku, since, auth.shareId);
@@ -861,13 +911,20 @@ export function createSyncApp(
       body.shareId,
       body.deviceId,
       sessionRetentionDays,
-      photoStore
+      photoStore,
+      extractSessionToken(c.req, body.sessionToken),
+      getShareAuthMode(c.env)
     );
     if (!auth.ok) {
       return c.json(
-        auth.expired ? { error: auth.error, expired: true, ended: true } : { error: auth.error },
+        auth.expired
+          ? { error: auth.error, expired: true, ended: true }
+          : { error: auth.error, ...(auth.code ? { code: auth.code } : {}) },
         auth.status
       );
+    }
+    if (auth.usedLegacyAuth) {
+      c.header("X-Share-Auth-Mode", "compat");
     }
 
     const result = await storage.applyNoteChanges(body.sku, body.changes, auth.shareId);
@@ -946,9 +1003,16 @@ export function createSyncApp(
       adminRefereeName: string;
       force?: boolean;
       escalateToDqThreshold?: unknown;
+      sessionToken?: unknown;
     }>();
 
-    if (!body.sku || !body.adminDeviceId || !body.adminRefereeName) {
+    const sku = typeof body.sku === "string" ? body.sku.trim() : "";
+    const adminDeviceId =
+      typeof body.adminDeviceId === "string" ? body.adminDeviceId.trim() : "";
+    const adminRefereeName =
+      typeof body.adminRefereeName === "string" ? body.adminRefereeName.trim() : "";
+
+    if (!sku || !adminDeviceId || !adminRefereeName) {
       return c.json({ error: "Missing required fields: sku, adminDeviceId, adminRefereeName" }, 400);
     }
 
@@ -968,56 +1032,80 @@ export function createSyncApp(
     const storage = c.get("storage");
     const photoStore = c.get("photoStore");
     const sessionRetentionDays = resolveSessionRetentionDays(c.env?.SESSION_RETENTION_DAYS);
-    const rawShares = await storage.getActiveSharesForSku(body.sku);
+    const authMode = getShareAuthMode(c.env);
+    const rawToken = extractSessionToken(c.req, body.sessionToken);
+    const rawShares = await storage.getActiveSharesForSku(sku);
     const activeShares = await filterActiveShares(storage, photoStore, rawShares, sessionRetentionDays);
 
     // If active share exists and user did not specify force, warn user
     if (activeShares.length > 0 && !body.force) {
-      const hostedByCaller = activeShares.find((s) => isSessionAdmin(s, body.adminDeviceId));
-      if (!hostedByCaller) {
-        const existing = activeShares[0];
-        return c.json(
-          {
-            error: "SHARE_ALREADY_EXISTS",
-            message: `A share session for ${body.sku} already exists and is hosted by ${existing.adminRefereeName}`,
-            existingShares: activeShares.map((s) => ({
-              sku: s.sku,
-              adminRefereeName: s.adminRefereeName,
-              participantCount: s.participants.length,
-              createdAt: s.createdAt,
-            })),
-          },
-          409
-        );
-      } else {
-        // Same admin already hosts a share, return existing session
-        return c.json({
-          success: true,
-          session: withSessionExpiry(hostedByCaller, sessionRetentionDays),
-          isExisting: true,
-        });
+      const existingSharesSummary = activeShares.map((s) => ({
+        sku: s.sku,
+        adminRefereeName: s.adminRefereeName,
+        participantCount: s.participants.length,
+        createdAt: s.createdAt,
+      }));
+      const hostedByCaller = activeShares.find((s) => isSessionAdmin(s, adminDeviceId));
+      if (hostedByCaller) {
+        if (rawToken) {
+          const auth = await authenticateShareParticipant({
+            session: hostedByCaller,
+            claimedDeviceId: adminDeviceId,
+            rawToken,
+            authMode,
+            requireAdmin: true,
+          });
+          if (auth.ok) {
+            return c.json({
+              success: true,
+              session: withSessionExpiry(hostedByCaller, sessionRetentionDays),
+              isExisting: true,
+              sessionToken: rawToken,
+            });
+          }
+        } else if (authMode === "compat") {
+          c.header("X-Share-Auth-Mode", "compat");
+          return c.json({
+            success: true,
+            session: withSessionExpiry(hostedByCaller, sessionRetentionDays),
+            isExisting: true,
+          });
+        }
       }
+
+      const existing = activeShares[0];
+      return c.json(
+        {
+          error: "SHARE_ALREADY_EXISTS",
+          message: `A share session for ${sku} already exists and is hosted by ${existing.adminRefereeName}`,
+          existingShares: existingSharesSummary,
+        },
+        409
+      );
     }
 
     const now = Date.now();
+    const sessionToken = nextSessionToken();
+    const tokenHash = await hashSessionToken(sessionToken);
     let session: ShareSessionRecord | null = null;
     for (let attempt = 0; attempt < maxShareCodeAttempts; attempt++) {
       const shareId = nextShareCode();
       try {
         session = await storage.createShareSession({
           id: shareId,
-          sku: body.sku,
-          adminDeviceId: body.adminDeviceId,
-          adminRefereeName: body.adminRefereeName,
+          sku,
+          adminDeviceId,
+          adminRefereeName,
           createdAt: now,
           updatedAt: now,
           ...(parsedThreshold !== undefined ? { escalateToDqThreshold: parsedThreshold } : {}),
           participants: [
             {
-              deviceId: body.adminDeviceId,
-              refereeName: body.adminRefereeName,
+              deviceId: adminDeviceId,
+              refereeName: adminRefereeName,
               role: "admin",
               joinedAt: now,
+              tokenHash,
             },
           ],
         });
@@ -1043,6 +1131,7 @@ export function createSyncApp(
     return c.json({
       success: true,
       session: withSessionExpiry(session, sessionRetentionDays),
+      sessionToken,
     });
   });
 
@@ -1062,8 +1151,9 @@ export function createSyncApp(
     const shareId = c.req.query("shareId")?.trim().toUpperCase();
     const deviceId = c.req.query("deviceId")?.trim();
     const sku = c.req.query("sku")?.trim();
+    const rawToken = extractSessionToken(c.req);
 
-    if (!shareId || !deviceId) {
+    if (!shareId || (!deviceId && !rawToken)) {
       return c.json(
         { error: "Missing required query parameters: shareId and deviceId" },
         400
@@ -1099,17 +1189,29 @@ export function createSyncApp(
       return c.json({ error: "Share session does not match event SKU" }, 403);
     }
 
-    const isMember =
-      session.adminDeviceId === deviceId ||
-      session.participants.some((p) => p.deviceId === deviceId);
-    if (!isMember) {
-      return c.json({ error: "Device is not a member of this share session" }, 403);
+    const auth = await authenticateShareParticipant({
+      session,
+      claimedDeviceId: deviceId || undefined,
+      rawToken,
+      authMode: getShareAuthMode(c.env),
+    });
+    if (!auth.ok) {
+      return c.json(
+        {
+          error: auth.error,
+          ...(auth.code ? { code: auth.code } : {}),
+        },
+        auth.status
+      );
+    }
+    if (auth.usedLegacyAuth) {
+      c.header("X-Share-Auth-Mode", "compat");
     }
 
     return await shareEvents.subscribe({
       shareId: session.id,
       sku: session.sku,
-      deviceId,
+      deviceId: auth.deviceId,
       request: c.req.raw,
       signal: c.req.raw.signal,
     });
@@ -1117,11 +1219,15 @@ export function createSyncApp(
 
   // Get share session status and participants
   app.get("/api/share/status", async (c) => {
-    const shareId = c.req.query("shareId");
-    const deviceId = c.req.query("deviceId");
+    const shareId = c.req.query("shareId")?.trim().toUpperCase();
+    const deviceId = c.req.query("deviceId")?.trim();
+    const rawToken = extractSessionToken(c.req);
 
     if (!shareId) {
       return c.json({ error: "Missing required 'shareId' query parameter" }, 400);
+    }
+    if (!deviceId && !rawToken) {
+      return c.json({ error: "Missing required 'deviceId' query parameter" }, 400);
     }
 
     const storage = c.get("storage");
@@ -1140,13 +1246,31 @@ export function createSyncApp(
       );
     }
 
-    const participant = deviceId ? session.participants.find((p) => p.deviceId === deviceId) : undefined;
+    const auth = await authenticateShareParticipant({
+      session,
+      claimedDeviceId: deviceId || undefined,
+      rawToken,
+      authMode: getShareAuthMode(c.env),
+    });
+    if (!auth.ok) {
+      return c.json(
+        {
+          error: auth.error,
+          ...(auth.code ? { code: auth.code } : {}),
+          ...(auth.isParticipant === false ? { isParticipant: false } : {}),
+        },
+        auth.status
+      );
+    }
+    if (auth.usedLegacyAuth) {
+      c.header("X-Share-Auth-Mode", "compat");
+    }
 
     return c.json({
       success: true,
       session: withSessionExpiry(session, sessionRetentionDays),
-      isParticipant: Boolean(participant),
-      role: participant ? (isParticipantAdmin(session, participant) ? "admin" : "member") : undefined,
+      isParticipant: true,
+      role: auth.isAdmin ? "admin" : "member",
     });
   });
 
@@ -1157,15 +1281,20 @@ export function createSyncApp(
       sku?: string;
       deviceId: string;
       refereeName: string;
+      sessionToken?: unknown;
     }>();
 
-    if (!body.deviceId || !body.refereeName) {
+    const deviceId = typeof body.deviceId === "string" ? body.deviceId.trim() : "";
+    const refereeName = typeof body.refereeName === "string" ? body.refereeName.trim() : "";
+
+    if (!deviceId || !refereeName) {
       return c.json({ error: "Missing required fields: deviceId, refereeName" }, 400);
     }
 
     const storage = c.get("storage");
     const photoStore = c.get("photoStore");
     const sessionRetentionDays = resolveSessionRetentionDays(c.env?.SESSION_RETENTION_DAYS);
+    const authMode = getShareAuthMode(c.env);
     const targetShareId = body.shareId?.trim().toUpperCase();
 
     if (!targetShareId) {
@@ -1184,11 +1313,76 @@ export function createSyncApp(
       );
     }
 
+    const rawToken = extractSessionToken(c.req, body.sessionToken);
+    const existingParticipant = session.participants.find((p) => p.deviceId === deviceId);
+
+    if (existingParticipant) {
+      if (rawToken) {
+        const tokenHash = await hashSessionToken(rawToken);
+        if (
+          !existingParticipant.tokenHash ||
+          !constantTimeEqual(existingParticipant.tokenHash, tokenHash)
+        ) {
+          return c.json(
+            {
+              error: "Invalid session token for existing participant",
+              code: "INVALID_SESSION_TOKEN",
+            },
+            403
+          );
+        }
+      } else if (authMode === "strict") {
+        return c.json(
+          {
+            error: "Session token is required to rejoin as an existing participant",
+            code: "SESSION_TOKEN_REQUIRED",
+          },
+          403
+        );
+      }
+
+      const updated = await storage.addParticipant(targetShareId, {
+        deviceId,
+        refereeName,
+        role: isParticipantAdmin(session, existingParticipant) ? "admin" : "member",
+        joinedAt: Date.now(),
+        ...(existingParticipant.tokenHash ? { tokenHash: existingParticipant.tokenHash } : {}),
+      });
+
+      if (updated) {
+        await dispatchRealtime(c, () =>
+          shareEvents!.notify({
+            type: "session_updated",
+            shareId: updated.id,
+            sku: updated.sku,
+            timestamp: Date.now(),
+            actorDeviceId: deviceId,
+            targetDeviceId: deviceId,
+            action: "joined",
+          })
+        );
+      }
+
+      if (!rawToken) {
+        c.header("X-Share-Auth-Mode", "compat");
+      }
+
+      return c.json({
+        success: true,
+        session: updated ? withSessionExpiry(updated, sessionRetentionDays) : null,
+        ...(rawToken ? { sessionToken: rawToken } : {}),
+      });
+    }
+
+    const sessionToken = nextSessionToken();
+    const tokenHash = await hashSessionToken(sessionToken);
+
     const updated = await storage.addParticipant(targetShareId, {
-      deviceId: body.deviceId,
-      refereeName: body.refereeName,
-      role: isSessionAdmin(session, body.deviceId) ? "admin" : "member",
+      deviceId,
+      refereeName,
+      role: "member",
       joinedAt: Date.now(),
+      tokenHash,
     });
 
     if (updated) {
@@ -1198,8 +1392,8 @@ export function createSyncApp(
           shareId: updated.id,
           sku: updated.sku,
           timestamp: Date.now(),
-          actorDeviceId: body.deviceId,
-          targetDeviceId: body.deviceId,
+          actorDeviceId: deviceId,
+          targetDeviceId: deviceId,
           action: "joined",
         })
       );
@@ -1208,6 +1402,7 @@ export function createSyncApp(
     return c.json({
       success: true,
       session: updated ? withSessionExpiry(updated, sessionRetentionDays) : null,
+      sessionToken,
     });
   });
 
@@ -1219,6 +1414,7 @@ export function createSyncApp(
       shareId?: string;
       sku?: string;
       adminDeviceId?: string;
+      sessionToken?: unknown;
     }>();
 
     const deviceId = typeof body.deviceId === "string" ? body.deviceId.trim() : "";
@@ -1237,17 +1433,47 @@ export function createSyncApp(
     const storage = c.get("storage");
     const photoStore = c.get("photoStore");
     const sessionRetentionDays = resolveSessionRetentionDays(c.env?.SESSION_RETENTION_DAYS);
+    const authMode = getShareAuthMode(c.env);
+    const rawToken = extractSessionToken(c.req, body.sessionToken);
     let targetShareId = body.shareId?.trim().toUpperCase();
+    let actorDeviceId = hasAdminDeviceId ? adminDeviceId : deviceId;
+    let usedLegacyAuth = false;
+    let explicitShareIds: string[] | undefined;
 
     if (hasAdminDeviceId) {
       if (!targetShareId && body.sku) {
         const rawActive = await storage.getActiveSharesForSku(body.sku);
         const active = await filterActiveShares(storage, photoStore, rawActive, sessionRetentionDays);
-        const matchingSession = active.find(
-          (s) =>
-            isSessionAdmin(s, adminDeviceId) &&
-            (s.adminDeviceId === deviceId || s.participants.some((p) => p.deviceId === deviceId))
-        );
+        if (!rawToken && authMode === "strict") {
+          return c.json(
+            { error: "Missing session token", code: "SESSION_TOKEN_REQUIRED" },
+            401
+          );
+        }
+        let matchingSession: ShareSessionRecord | undefined;
+        let sawInvalidToken = false;
+        for (const s of active) {
+          const hasTarget =
+            s.adminDeviceId === deviceId || s.participants.some((p) => p.deviceId === deviceId);
+          if (!hasTarget) continue;
+          const auth = await authenticateShareParticipant({
+            session: s,
+            claimedDeviceId: adminDeviceId,
+            rawToken,
+            authMode,
+            requireAdmin: true,
+            adminError: "Only the session admin can rename other participants",
+          });
+          if (auth.ok) {
+            matchingSession = s;
+            actorDeviceId = auth.deviceId;
+            usedLegacyAuth = auth.usedLegacyAuth;
+            break;
+          }
+          if (auth.status === 401) {
+            sawInvalidToken = true;
+          }
+        }
         if (matchingSession) {
           targetShareId = matchingSession.id;
         } else {
@@ -1255,6 +1481,12 @@ export function createSyncApp(
             (s) => s.adminDeviceId === deviceId || s.participants.some((p) => p.deviceId === deviceId)
           );
           if (targetInOtherSession) {
+            if (sawInvalidToken) {
+              return c.json(
+                { error: "Invalid session token", code: "INVALID_SESSION_TOKEN" },
+                401
+              );
+            }
             return c.json({ error: "Only the session admin can rename other participants" }, 403);
           }
           return c.json({ error: "Share session not found" }, 404);
@@ -1281,9 +1513,22 @@ export function createSyncApp(
         return c.json({ error: "Share session does not match event SKU" }, 403);
       }
 
-      if (!isSessionAdmin(existing, adminDeviceId)) {
-        return c.json({ error: "Only the session admin can rename other participants" }, 403);
+      const auth = await authenticateShareParticipant({
+        session: existing,
+        claimedDeviceId: adminDeviceId,
+        rawToken,
+        authMode,
+        requireAdmin: true,
+        adminError: "Only the session admin can rename other participants",
+      });
+      if (!auth.ok) {
+        return c.json(
+          { error: auth.error, ...(auth.code ? { code: auth.code } : {}) },
+          auth.status
+        );
       }
+      actorDeviceId = auth.deviceId;
+      usedLegacyAuth = auth.usedLegacyAuth;
 
       if (
         existing.adminDeviceId !== deviceId &&
@@ -1293,11 +1538,69 @@ export function createSyncApp(
       }
     } else if (targetShareId) {
       const existing = await storage.getShareSession(targetShareId);
-      if (existing && (await expireSessionIfNeeded(storage, photoStore, existing, sessionRetentionDays))) {
+      if (!existing) {
+        if (!rawToken && authMode === "strict") {
+          return c.json(
+            { error: "Missing session token", code: "SESSION_TOKEN_REQUIRED" },
+            401
+          );
+        }
+        return c.json({
+          success: true,
+          session: null,
+          updatedSessions: [],
+        });
+      }
+      if (await expireSessionIfNeeded(storage, photoStore, existing, sessionRetentionDays)) {
         return c.json(
           { error: "Share session has expired due to inactivity", expired: true, ended: true },
           410
         );
+      }
+      if (body.sku && existing.sku.trim().toUpperCase() !== body.sku.trim().toUpperCase()) {
+        return c.json({ error: "Share session does not match event SKU" }, 403);
+      }
+      if (rawToken) {
+        const auth = await authenticateShareParticipant({
+          session: existing,
+          rawToken,
+          authMode,
+        });
+        if (!auth.ok) {
+          return c.json(
+            { error: auth.error, ...(auth.code ? { code: auth.code } : {}) },
+            auth.status
+          );
+        }
+        actorDeviceId = auth.deviceId;
+        if (auth.deviceId !== deviceId) {
+          if (!auth.isAdmin) {
+            return c.json({ error: "Only the session admin can rename other participants" }, 403);
+          }
+          if (
+            existing.adminDeviceId !== deviceId &&
+            !existing.participants.some((p) => p.deviceId === deviceId)
+          ) {
+            return c.json({ error: "Participant not found in share session" }, 404);
+          }
+        }
+      } else if (authMode === "strict") {
+        return c.json(
+          { error: "Missing session token", code: "SESSION_TOKEN_REQUIRED" },
+          401
+        );
+      } else {
+        const isMember =
+          existing.adminDeviceId === deviceId ||
+          existing.participants.some((p) => p.deviceId === deviceId);
+        if (!isMember) {
+          return c.json({
+            success: true,
+            session: null,
+            updatedSessions: [],
+          });
+        }
+        usedLegacyAuth = true;
       }
     } else if (body.sku) {
       const rawActive = await storage.getActiveSharesForSku(body.sku);
@@ -1306,22 +1609,96 @@ export function createSyncApp(
         (s) => s.adminDeviceId === deviceId || s.participants.some((p) => p.deviceId === deviceId)
       );
       if (!memberSession) {
+        if (!rawToken && authMode === "strict") {
+          return c.json(
+            { error: "Missing session token", code: "SESSION_TOKEN_REQUIRED" },
+            401
+          );
+        }
         return c.json({
           success: true,
           session: null,
           updatedSessions: [],
         });
       }
+      const auth = await authenticateShareParticipant({
+        session: memberSession,
+        claimedDeviceId: deviceId,
+        rawToken,
+        authMode,
+      });
+      if (!auth.ok) {
+        return c.json(
+          { error: auth.error, ...(auth.code ? { code: auth.code } : {}) },
+          auth.status
+        );
+      }
+      actorDeviceId = auth.deviceId;
+      usedLegacyAuth = auth.usedLegacyAuth;
       targetShareId = memberSession.id;
+    } else {
+      if (!rawToken && authMode === "strict") {
+        return c.json(
+          { error: "Missing session token", code: "SESSION_TOKEN_REQUIRED" },
+          401
+        );
+      }
+      if (storage.getShareSessionsForDevice) {
+        const rawSessions = await storage.getShareSessionsForDevice(deviceId);
+        const active = await filterActiveShares(
+          storage,
+          photoStore,
+          rawSessions,
+          sessionRetentionDays
+        );
+        if (rawToken) {
+          const matchedIds: string[] = [];
+          for (const s of active) {
+            const auth = await authenticateShareParticipant({
+              session: s,
+              claimedDeviceId: deviceId,
+              rawToken,
+              authMode,
+            });
+            if (auth.ok) {
+              matchedIds.push(s.id);
+              actorDeviceId = auth.deviceId;
+            }
+          }
+          if (active.length > 0 && matchedIds.length === 0) {
+            return c.json(
+              { error: "Invalid session token", code: "INVALID_SESSION_TOKEN" },
+              401
+            );
+          }
+          explicitShareIds = matchedIds;
+        } else {
+          usedLegacyAuth = true;
+          explicitShareIds = active.map((s) => s.id);
+        }
+      } else if (authMode === "strict") {
+        return c.json({ error: "Missing required field: shareId" }, 400);
+      } else {
+        usedLegacyAuth = true;
+      }
     }
 
-    const updatedSessions = (
-      await storage.updateParticipantName(
+    let rawUpdatedSessions: ShareSessionRecord[];
+    if (explicitShareIds) {
+      rawUpdatedSessions = [];
+      for (const sid of explicitShareIds) {
+        const updatedForShare = await storage.updateParticipantName(deviceId, refereeName, sid);
+        rawUpdatedSessions.push(...updatedForShare);
+      }
+    } else {
+      rawUpdatedSessions = await storage.updateParticipantName(
         deviceId,
         refereeName,
         targetShareId
-      )
-    )
+      );
+    }
+
+    const updatedSessions = rawUpdatedSessions
       .filter(
         (s) =>
           !isSessionExpired(s, sessionRetentionDays) &&
@@ -1330,7 +1707,6 @@ export function createSyncApp(
       .map((s) => withSessionExpiry(s, sessionRetentionDays));
 
     if (updatedSessions.length > 0) {
-      const actorDeviceId = hasAdminDeviceId ? adminDeviceId : deviceId;
       await dispatchRealtime(c, async () => {
         for (const s of updatedSessions) {
           await shareEvents!.notify({
@@ -1346,6 +1722,10 @@ export function createSyncApp(
       });
     }
 
+    if (usedLegacyAuth) {
+      c.header("X-Share-Auth-Mode", "compat");
+    }
+
     return c.json({
       success: true,
       session: updatedSessions[0] || null,
@@ -1359,13 +1739,15 @@ export function createSyncApp(
       shareId?: unknown;
       adminDeviceId?: unknown;
       escalateToDqThreshold?: unknown;
+      sessionToken?: unknown;
     }>();
 
     const shareId = typeof body.shareId === "string" ? body.shareId.trim().toUpperCase() : "";
     const adminDeviceId =
       typeof body.adminDeviceId === "string" ? body.adminDeviceId.trim() : "";
+    const rawToken = extractSessionToken(c.req, body.sessionToken);
 
-    if (!shareId || !adminDeviceId) {
+    if (!shareId || (!adminDeviceId && !rawToken)) {
       return c.json({ error: "Missing required fields: shareId, adminDeviceId" }, 400);
     }
 
@@ -1394,8 +1776,22 @@ export function createSyncApp(
       );
     }
 
-    if (!isSessionAdmin(session, adminDeviceId)) {
-      return c.json({ error: "Only the session admin can update event settings" }, 403);
+    const auth = await authenticateShareParticipant({
+      session,
+      claimedDeviceId: adminDeviceId || undefined,
+      rawToken,
+      authMode: getShareAuthMode(c.env),
+      requireAdmin: true,
+      adminError: "Only the session admin can update event settings",
+    });
+    if (!auth.ok) {
+      return c.json(
+        { error: auth.error, ...(auth.code ? { code: auth.code } : {}) },
+        auth.status
+      );
+    }
+    if (auth.usedLegacyAuth) {
+      c.header("X-Share-Auth-Mode", "compat");
     }
 
     if (!storage.updateShareSettings) {
@@ -1418,7 +1814,7 @@ export function createSyncApp(
         shareId: updated.id,
         sku: updated.sku,
         timestamp: Date.now(),
-        actorDeviceId: adminDeviceId,
+        actorDeviceId: auth.deviceId,
         action: "settings_updated",
       })
     );
@@ -1436,6 +1832,7 @@ export function createSyncApp(
       adminDeviceId?: unknown;
       targetDeviceId?: unknown;
       role?: unknown;
+      sessionToken?: unknown;
     }>();
 
     const shareId = typeof body.shareId === "string" ? body.shareId.trim().toUpperCase() : "";
@@ -1443,8 +1840,9 @@ export function createSyncApp(
       typeof body.adminDeviceId === "string" ? body.adminDeviceId.trim() : "";
     const targetDeviceId =
       typeof body.targetDeviceId === "string" ? body.targetDeviceId.trim() : "";
+    const rawToken = extractSessionToken(c.req, body.sessionToken);
 
-    if (!shareId || !adminDeviceId || !targetDeviceId) {
+    if (!shareId || (!adminDeviceId && !rawToken) || !targetDeviceId) {
       return c.json(
         { error: "Missing required fields: shareId, adminDeviceId, targetDeviceId, role" },
         400
@@ -1471,8 +1869,22 @@ export function createSyncApp(
       );
     }
 
-    if (!isSessionAdmin(session, adminDeviceId)) {
-      return c.json({ error: "Only a session admin can update participant roles" }, 403);
+    const auth = await authenticateShareParticipant({
+      session,
+      claimedDeviceId: adminDeviceId || undefined,
+      rawToken,
+      authMode: getShareAuthMode(c.env),
+      requireAdmin: true,
+      adminError: "Only a session admin can update participant roles",
+    });
+    if (!auth.ok) {
+      return c.json(
+        { error: auth.error, ...(auth.code ? { code: auth.code } : {}) },
+        auth.status
+      );
+    }
+    if (auth.usedLegacyAuth) {
+      c.header("X-Share-Auth-Mode", "compat");
     }
 
     if (!session.participants.some((p) => p.deviceId === targetDeviceId)) {
@@ -1498,7 +1910,7 @@ export function createSyncApp(
           shareId: updated.id,
           sku: updated.sku,
           timestamp: Date.now(),
-          actorDeviceId: adminDeviceId,
+          actorDeviceId: auth.deviceId,
           targetDeviceId,
           action: "role_updated",
         })
@@ -1529,6 +1941,7 @@ export function createSyncApp(
       shareId?: unknown;
       adminDeviceId?: unknown;
       newAdminDeviceId?: unknown;
+      sessionToken?: unknown;
     }>();
 
     const shareId = typeof body.shareId === "string" ? body.shareId.trim().toUpperCase() : "";
@@ -1536,15 +1949,16 @@ export function createSyncApp(
       typeof body.adminDeviceId === "string" ? body.adminDeviceId.trim() : "";
     const newAdminDeviceId =
       typeof body.newAdminDeviceId === "string" ? body.newAdminDeviceId.trim() : "";
+    const rawToken = extractSessionToken(c.req, body.sessionToken);
 
-    if (!shareId || !adminDeviceId || !newAdminDeviceId) {
+    if (!shareId || (!adminDeviceId && !rawToken) || !newAdminDeviceId) {
       return c.json(
         { error: "Missing required fields: shareId, adminDeviceId, newAdminDeviceId" },
         400
       );
     }
 
-    if (newAdminDeviceId === adminDeviceId) {
+    if (adminDeviceId && newAdminDeviceId === adminDeviceId) {
       return c.json(
         {
           error: CANNOT_TRANSFER_ADMIN_TO_SELF,
@@ -1570,8 +1984,32 @@ export function createSyncApp(
       );
     }
 
-    if (!isSessionAdmin(session, adminDeviceId)) {
-      return c.json({ error: "Only a session admin can transfer admin ownership" }, 403);
+    const auth = await authenticateShareParticipant({
+      session,
+      claimedDeviceId: adminDeviceId || undefined,
+      rawToken,
+      authMode: getShareAuthMode(c.env),
+      requireAdmin: true,
+      adminError: "Only a session admin can transfer admin ownership",
+    });
+    if (!auth.ok) {
+      return c.json(
+        { error: auth.error, ...(auth.code ? { code: auth.code } : {}) },
+        auth.status
+      );
+    }
+    if (auth.usedLegacyAuth) {
+      c.header("X-Share-Auth-Mode", "compat");
+    }
+
+    if (newAdminDeviceId === auth.deviceId) {
+      return c.json(
+        {
+          error: CANNOT_TRANSFER_ADMIN_TO_SELF,
+          message: "Cannot transfer admin role to yourself",
+        },
+        400
+      );
     }
 
     if (!session.participants.some((p) => p.deviceId === newAdminDeviceId)) {
@@ -1586,7 +2024,7 @@ export function createSyncApp(
     }
 
     try {
-      const updated = await storage.transferAdmin(shareId, adminDeviceId, newAdminDeviceId);
+      const updated = await storage.transferAdmin(shareId, auth.deviceId, newAdminDeviceId);
       if (!updated) {
         return c.json({ error: "Participant not found in share session" }, 404);
       }
@@ -1597,7 +2035,7 @@ export function createSyncApp(
           shareId: updated.id,
           sku: updated.sku,
           timestamp: Date.now(),
-          actorDeviceId: adminDeviceId,
+          actorDeviceId: auth.deviceId,
           targetDeviceId: newAdminDeviceId,
           action: "admin_transferred",
         })
@@ -1626,13 +2064,15 @@ export function createSyncApp(
     const body = await c.req.json<{
       shareId?: unknown;
       adminDeviceId?: unknown;
+      sessionToken?: unknown;
     }>();
 
     const shareId = typeof body.shareId === "string" ? body.shareId.trim().toUpperCase() : "";
     const adminDeviceId =
       typeof body.adminDeviceId === "string" ? body.adminDeviceId.trim() : "";
+    const rawToken = extractSessionToken(c.req, body.sessionToken);
 
-    if (!shareId || !adminDeviceId) {
+    if (!shareId || (!adminDeviceId && !rawToken)) {
       return c.json({ error: "Missing required fields: shareId, adminDeviceId" }, 400);
     }
 
@@ -1652,8 +2092,22 @@ export function createSyncApp(
       );
     }
 
-    if (!isSessionAdmin(session, adminDeviceId)) {
-      return c.json({ error: "Only a session admin can close the share session" }, 403);
+    const auth = await authenticateShareParticipant({
+      session,
+      claimedDeviceId: adminDeviceId || undefined,
+      rawToken,
+      authMode: getShareAuthMode(c.env),
+      requireAdmin: true,
+      adminError: "Only a session admin can close the share session",
+    });
+    if (!auth.ok) {
+      return c.json(
+        { error: auth.error, ...(auth.code ? { code: auth.code } : {}) },
+        auth.status
+      );
+    }
+    if (auth.usedLegacyAuth) {
+      c.header("X-Share-Auth-Mode", "compat");
     }
 
     if (!storage.closeShareSession) {
@@ -1693,28 +2147,70 @@ export function createSyncApp(
     const body = await c.req.json<{
       shareId?: unknown;
       deviceId?: unknown;
+      sessionToken?: unknown;
     }>();
 
     const shareId = typeof body.shareId === "string" ? body.shareId.trim().toUpperCase() : "";
     const deviceId = typeof body.deviceId === "string" ? body.deviceId.trim() : "";
+    const rawToken = extractSessionToken(c.req, body.sessionToken);
 
-    if (!shareId || !deviceId) {
+    if (!shareId || (!deviceId && !rawToken)) {
       return c.json({ error: "Missing required fields: shareId, deviceId" }, 400);
     }
 
     const storage = c.get("storage");
     const photoStore = c.get("photoStore");
     const sessionRetentionDays = resolveSessionRetentionDays(c.env?.SESSION_RETENTION_DAYS);
+    const authMode = getShareAuthMode(c.env);
     try {
       const existing = await storage.getShareSession(shareId);
-      if (existing && (await expireSessionIfNeeded(storage, photoStore, existing, sessionRetentionDays))) {
+      if (!existing) {
+        if (!rawToken && authMode === "strict") {
+          return c.json(
+            { error: "Missing session token", code: "SESSION_TOKEN_REQUIRED" },
+            401
+          );
+        }
+        const result = await storage.removeParticipant(shareId, deviceId);
+        return c.json({
+          success: true,
+          deleted: result.deleted,
+          remainingCount: result.session ? result.session.participants.length : 0,
+        });
+      }
+
+      if (isSessionExpired(existing, sessionRetentionDays)) {
+        if (!rawToken && authMode === "strict") {
+          return c.json(
+            { error: "Missing session token", code: "SESSION_TOKEN_REQUIRED" },
+            401
+          );
+        }
+        await expireSessionIfNeeded(storage, photoStore, existing, sessionRetentionDays);
         return c.json({
           success: true,
           deleted: true,
           remainingCount: 0,
         });
       }
-      const result = await storage.removeParticipant(shareId, deviceId);
+
+      const auth = await authenticateShareParticipant({
+        session: existing,
+        claimedDeviceId: deviceId || undefined,
+        rawToken,
+        authMode,
+      });
+      if (!auth.ok) {
+        return c.json(
+          { error: auth.error, ...(auth.code ? { code: auth.code } : {}) },
+          auth.status
+        );
+      }
+      if (auth.usedLegacyAuth) {
+        c.header("X-Share-Auth-Mode", "compat");
+      }
+
+      const result = await storage.removeParticipant(shareId, auth.deviceId);
       if (result.deleted && result.deletedPhotoKeys?.length && photoStore) {
         try {
           await photoStore.delete(result.deletedPhotoKeys);
@@ -1730,7 +2226,7 @@ export function createSyncApp(
         await dispatchRealtime(c, async () => {
           await shareEvents!.disconnectParticipant(
             shareId,
-            deviceId,
+            auth.deviceId,
             "left"
           );
           await shareEvents!.notify({
@@ -1738,8 +2234,8 @@ export function createSyncApp(
             shareId: result.session?.id ?? shareId,
             sku: result.session?.sku ?? existing?.sku,
             timestamp: Date.now(),
-            actorDeviceId: deviceId,
-            targetDeviceId: deviceId,
+            actorDeviceId: auth.deviceId,
+            targetDeviceId: auth.deviceId,
             action: "left",
           });
         });
@@ -1770,6 +2266,7 @@ export function createSyncApp(
       shareId?: unknown;
       adminDeviceId?: unknown;
       targetDeviceId?: unknown;
+      sessionToken?: unknown;
     }>();
 
     const shareId = typeof body.shareId === "string" ? body.shareId.trim().toUpperCase() : "";
@@ -1777,8 +2274,9 @@ export function createSyncApp(
       typeof body.adminDeviceId === "string" ? body.adminDeviceId.trim() : "";
     const targetDeviceId =
       typeof body.targetDeviceId === "string" ? body.targetDeviceId.trim() : "";
+    const rawToken = extractSessionToken(c.req, body.sessionToken);
 
-    if (!shareId || !adminDeviceId || !targetDeviceId) {
+    if (!shareId || (!adminDeviceId && !rawToken) || !targetDeviceId) {
       return c.json({ error: "Missing required fields: shareId, adminDeviceId, targetDeviceId" }, 400);
     }
 
@@ -1798,11 +2296,25 @@ export function createSyncApp(
       );
     }
 
-    if (!isSessionAdmin(session, adminDeviceId)) {
-      return c.json({ error: "Only the session admin can remove participants" }, 403);
+    const auth = await authenticateShareParticipant({
+      session,
+      claimedDeviceId: adminDeviceId || undefined,
+      rawToken,
+      authMode: getShareAuthMode(c.env),
+      requireAdmin: true,
+      adminError: "Only the session admin can remove participants",
+    });
+    if (!auth.ok) {
+      return c.json(
+        { error: auth.error, ...(auth.code ? { code: auth.code } : {}) },
+        auth.status
+      );
+    }
+    if (auth.usedLegacyAuth) {
+      c.header("X-Share-Auth-Mode", "compat");
     }
 
-    if (targetDeviceId === adminDeviceId) {
+    if (targetDeviceId === auth.deviceId) {
       return c.json({ error: "Admin cannot remove themselves via this endpoint. Use leave endpoint." }, 400);
     }
 
@@ -1819,7 +2331,7 @@ export function createSyncApp(
           shareId: session.id,
           sku: session.sku,
           timestamp: Date.now(),
-          actorDeviceId: adminDeviceId,
+          actorDeviceId: auth.deviceId,
           targetDeviceId,
           action: "removed",
         });
@@ -1873,13 +2385,20 @@ export function createSyncApp(
       shareId,
       deviceId,
       sessionRetentionDays,
-      photoStore
+      photoStore,
+      extractSessionToken(c.req),
+      getShareAuthMode(c.env)
     );
     if (!auth.ok) {
       return c.json(
-        auth.expired ? { error: auth.error, expired: true, ended: true } : { error: auth.error },
+        auth.expired
+          ? { error: auth.error, expired: true, ended: true }
+          : { error: auth.error, ...(auth.code ? { code: auth.code } : {}) },
         auth.status
       );
+    }
+    if (auth.usedLegacyAuth) {
+      c.header("X-Share-Auth-Mode", "compat");
     }
 
     const contentLengthHeader = c.req.header("content-length");
@@ -2013,13 +2532,20 @@ export function createSyncApp(
       shareId,
       deviceId,
       sessionRetentionDays,
-      photoStore
+      photoStore,
+      extractSessionToken(c.req),
+      getShareAuthMode(c.env)
     );
     if (!auth.ok) {
       return c.json(
-        auth.expired ? { error: auth.error, expired: true, ended: true } : { error: auth.error },
+        auth.expired
+          ? { error: auth.error, expired: true, ended: true }
+          : { error: auth.error, ...(auth.code ? { code: auth.code } : {}) },
         auth.status
       );
+    }
+    if (auth.usedLegacyAuth) {
+      c.header("X-Share-Auth-Mode", "compat");
     }
 
     const meta = await storage.getPhotoMeta(id);
@@ -2091,13 +2617,20 @@ export function createSyncApp(
       shareId,
       deviceId,
       sessionRetentionDays,
-      photoStore
+      photoStore,
+      extractSessionToken(c.req),
+      getShareAuthMode(c.env)
     );
     if (!auth.ok) {
       return c.json(
-        auth.expired ? { error: auth.error, expired: true, ended: true } : { error: auth.error },
+        auth.expired
+          ? { error: auth.error, expired: true, ended: true }
+          : { error: auth.error, ...(auth.code ? { code: auth.code } : {}) },
         auth.status
       );
+    }
+    if (auth.usedLegacyAuth) {
+      c.header("X-Share-Auth-Mode", "compat");
     }
 
     const meta = await storage.getPhotoMeta(id);

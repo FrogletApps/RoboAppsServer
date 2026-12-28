@@ -25,6 +25,7 @@ export interface Env {
   SERVER_NAME?: string;
   PHOTO_RETENTION_DAYS?: string;
   SESSION_RETENTION_DAYS?: string;
+  SHARE_AUTH_MODE?: string;
   VEX_EVENTS_TOKEN?: string;
   VEX_API_KEY?: string;
   ALLOWED_ORIGINS?: string;

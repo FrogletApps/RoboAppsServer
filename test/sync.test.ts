@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert";
 import { createSyncApp } from "../src/core/app.js";
+import { hashSessionToken } from "../src/core/share-auth.js";
 import { LocalSqliteAdapter } from "../src/adapters/local-sqlite.js";
 import type { StorageAdapter, IncidentNoteRecord, EventRecord } from "../src/core/types.js";
 
@@ -103,11 +104,18 @@ class MockStorageAdapter implements StorageAdapter {
 }
 
 
-function seedSession(
+async function seedSession(
   storage: MockStorageAdapter,
   opts: { id: string; sku: string; adminDeviceId: string; memberDeviceIds?: string[]; updatedAt?: number }
-) {
+): Promise<Record<string, string>> {
   const now = opts.updatedAt ?? Date.now();
+  const tokens: Record<string, string> = {
+    [opts.adminDeviceId]: `tok-${opts.id}-${opts.adminDeviceId}`,
+  };
+  for (const deviceId of opts.memberDeviceIds ?? []) {
+    tokens[deviceId] = `tok-${opts.id}-${deviceId}`;
+  }
+
   storage.shareSessions.push({
     id: opts.id,
     sku: opts.sku,
@@ -116,15 +124,26 @@ function seedSession(
     createdAt: now,
     updatedAt: now,
     participants: [
-      { deviceId: opts.adminDeviceId, refereeName: "Head Referee", role: "admin", joinedAt: now },
-      ...(opts.memberDeviceIds ?? []).map((deviceId) => ({
-        deviceId,
-        refereeName: `Member ${deviceId}`,
-        role: "member",
+      {
+        deviceId: opts.adminDeviceId,
+        refereeName: "Head Referee",
+        role: "admin",
         joinedAt: now,
-      })),
+        tokenHash: await hashSessionToken(tokens[opts.adminDeviceId]),
+      },
+      ...(await Promise.all(
+        (opts.memberDeviceIds ?? []).map(async (deviceId) => ({
+          deviceId,
+          refereeName: `Member ${deviceId}`,
+          role: "member",
+          joinedAt: now,
+          tokenHash: await hashSessionToken(tokens[deviceId]),
+        }))
+      )),
     ],
   });
+
+  return tokens;
 }
 
 describe("Sync Server Endpoints", () => {
@@ -142,36 +161,55 @@ describe("Sync Server Endpoints", () => {
 
     it("should reject pull when shareId or deviceId is missing, invalid, mismatched SKU, or non-member", async () => {
       const storage = new MockStorageAdapter();
-      seedSession(storage, { id: "SHR001", sku: "RE-VRC-23-1234", adminDeviceId: "dev-1" });
+      const tokens = await seedSession(storage, { id: "SHR001", sku: "RE-VRC-23-1234", adminDeviceId: "dev-1" });
       const app = createSyncApp(storage);
+      const strictApp = createSyncApp(storage, undefined, { shareAuthMode: "strict" });
 
       // Missing shareId and deviceId
       const missingBoth = await app.request("/api/sync/pull?sku=RE-VRC-23-1234");
       assert.strictEqual(missingBoth.status, 400);
 
-      // Missing deviceId
+      // Missing deviceId and token
       const missingDevice = await app.request("/api/sync/pull?sku=RE-VRC-23-1234&shareId=SHR001");
       assert.strictEqual(missingDevice.status, 400);
 
+      // Missing token with valid deviceId -> 401 in strict mode
+      const missingToken = await strictApp.request("/api/sync/pull?sku=RE-VRC-23-1234&shareId=SHR001&deviceId=dev-1");
+      assert.strictEqual(missingToken.status, 401);
+
+      // Invalid token -> 401
+      const invalidToken = await app.request("/api/sync/pull?sku=RE-VRC-23-1234&shareId=SHR001&deviceId=dev-1", {
+        headers: { Authorization: "Bearer wrong-token" },
+      });
+      assert.strictEqual(invalidToken.status, 401);
+
       // Unknown shareId
-      const unknownShare = await app.request("/api/sync/pull?sku=RE-VRC-23-1234&shareId=NOPE99&deviceId=dev-1");
+      const unknownShare = await app.request("/api/sync/pull?sku=RE-VRC-23-1234&shareId=NOPE99&deviceId=dev-1", {
+        headers: { Authorization: `Bearer ${tokens["dev-1"]}` },
+      });
       assert.strictEqual(unknownShare.status, 404);
 
       // Wrong SKU for shareId
-      const wrongSku = await app.request("/api/sync/pull?sku=OTHER-SKU&shareId=SHR001&deviceId=dev-1");
+      const wrongSku = await app.request("/api/sync/pull?sku=OTHER-SKU&shareId=SHR001&deviceId=dev-1", {
+        headers: { Authorization: `Bearer ${tokens["dev-1"]}` },
+      });
       assert.strictEqual(wrongSku.status, 403);
 
-      // Non-member deviceId
-      const nonMember = await app.request("/api/sync/pull?sku=RE-VRC-23-1234&shareId=SHR001&deviceId=dev-intruder");
+      // Non-member deviceId with wrong/valid token
+      const nonMember = await app.request("/api/sync/pull?sku=RE-VRC-23-1234&shareId=SHR001&deviceId=dev-intruder", {
+        headers: { Authorization: `Bearer ${tokens["dev-1"]}` },
+      });
       assert.strictEqual(nonMember.status, 403);
     });
 
     it("should return empty changes and since version when no notes exist", async () => {
       const storage = new MockStorageAdapter();
-      seedSession(storage, { id: "SHR001", sku: "RE-VRC-23-1234", adminDeviceId: "dev-1" });
+      const tokens = await seedSession(storage, { id: "SHR001", sku: "RE-VRC-23-1234", adminDeviceId: "dev-1" });
       const app = createSyncApp(storage);
 
-      const res = await app.request("/api/sync/pull?sku=RE-VRC-23-1234&shareId=SHR001&deviceId=dev-1");
+      const res = await app.request("/api/sync/pull?sku=RE-VRC-23-1234&shareId=SHR001&deviceId=dev-1", {
+        headers: { Authorization: `Bearer ${tokens["dev-1"]}` },
+      });
       assert.strictEqual(res.status, 200);
 
       const json = await res.json();
@@ -184,7 +222,7 @@ describe("Sync Server Endpoints", () => {
 
     it("should return notes filtered by since version and shareId and calculate latestVersion", async () => {
       const storage = new MockStorageAdapter();
-      seedSession(storage, { id: "SHR001", sku: "RE-VRC-23-1234", adminDeviceId: "dev-1" });
+      const tokens = await seedSession(storage, { id: "SHR001", sku: "RE-VRC-23-1234", adminDeviceId: "dev-1" });
       const sampleNote1: IncidentNoteRecord = {
         id: "note-1",
         sku: "RE-VRC-23-1234",
@@ -250,7 +288,9 @@ describe("Sync Server Endpoints", () => {
       const app = createSyncApp(storage);
 
       // Pull since version 0
-      const res1 = await app.request("/api/sync/pull?sku=RE-VRC-23-1234&since=0&shareId=SHR001&deviceId=dev-1");
+      const res1 = await app.request("/api/sync/pull?sku=RE-VRC-23-1234&since=0&shareId=SHR001&deviceId=dev-1", {
+        headers: { Authorization: `Bearer ${tokens["dev-1"]}` },
+      });
       assert.strictEqual(res1.status, 200);
       const json1 = await res1.json();
       assert.strictEqual(json1.sku, "RE-VRC-23-1234");
@@ -258,7 +298,9 @@ describe("Sync Server Endpoints", () => {
       assert.strictEqual(json1.changes.length, 2);
 
       // Pull since version 1
-      const res2 = await app.request("/api/sync/pull?sku=RE-VRC-23-1234&since=1&shareId=SHR001&deviceId=dev-1");
+      const res2 = await app.request("/api/sync/pull?sku=RE-VRC-23-1234&since=1&shareId=SHR001&deviceId=dev-1", {
+        headers: { Authorization: `Bearer ${tokens["dev-1"]}` },
+      });
       assert.strictEqual(res2.status, 200);
       const json2 = await res2.json();
       assert.strictEqual(json2.sku, "RE-VRC-23-1234");
@@ -267,7 +309,9 @@ describe("Sync Server Endpoints", () => {
       assert.strictEqual(json2.changes[0].id, "note-2");
 
       // Pull since version 2 (up to date)
-      const res3 = await app.request("/api/sync/pull?sku=RE-VRC-23-1234&since=2&shareId=SHR001&deviceId=dev-1");
+      const res3 = await app.request("/api/sync/pull?sku=RE-VRC-23-1234&since=2&shareId=SHR001&deviceId=dev-1", {
+        headers: { Authorization: `Bearer ${tokens["dev-1"]}` },
+      });
       assert.strictEqual(res3.status, 200);
       const json3 = await res3.json();
       assert.strictEqual(json3.sku, "RE-VRC-23-1234");
@@ -309,21 +353,38 @@ describe("Sync Server Endpoints", () => {
 
     it("should reject push when shareId/deviceId is missing or device is not a session member", async () => {
       const storage = new MockStorageAdapter();
-      seedSession(storage, { id: "SHR001", sku: "RE-VRC-23-1234", adminDeviceId: "dev-1" });
+      const tokens = await seedSession(storage, { id: "SHR001", sku: "RE-VRC-23-1234", adminDeviceId: "dev-1" });
       const app = createSyncApp(storage);
+      const strictApp = createSyncApp(storage, undefined, { shareAuthMode: "strict" });
 
       // Missing shareId
       const missingShare = await app.request("/api/sync/push", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokens["dev-1"]}` },
         body: JSON.stringify({ sku: "RE-VRC-23-1234", deviceId: "dev-1", changes: [] }),
       });
       assert.strictEqual(missingShare.status, 400);
 
+      // Missing token -> 401 in strict mode
+      const missingToken = await strictApp.request("/api/sync/push", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sku: "RE-VRC-23-1234", shareId: "SHR001", deviceId: "dev-1", changes: [] }),
+      });
+      assert.strictEqual(missingToken.status, 401);
+
+      // Invalid token
+      const invalidToken = await app.request("/api/sync/push", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer nope" },
+        body: JSON.stringify({ sku: "RE-VRC-23-1234", shareId: "SHR001", deviceId: "dev-1", changes: [] }),
+      });
+      assert.strictEqual(invalidToken.status, 401);
+
       // Non-member deviceId
       const nonMember = await app.request("/api/sync/push", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokens["dev-1"]}` },
         body: JSON.stringify({ sku: "RE-VRC-23-1234", shareId: "SHR001", deviceId: "dev-intruder", changes: [] }),
       });
       assert.strictEqual(nonMember.status, 403);
@@ -331,7 +392,7 @@ describe("Sync Server Endpoints", () => {
 
     it("should successfully push changes and return updated latestVersion and appliedCount", async () => {
       const storage = new MockStorageAdapter();
-      seedSession(storage, { id: "SHR001", sku: "RE-VRC-23-1234", adminDeviceId: "dev-1" });
+      const tokens = await seedSession(storage, { id: "SHR001", sku: "RE-VRC-23-1234", adminDeviceId: "dev-1" });
       const app = createSyncApp(storage);
 
       const change1: IncidentNoteRecord = {
@@ -366,7 +427,7 @@ describe("Sync Server Endpoints", () => {
 
       const res = await app.request("/api/sync/push", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokens["dev-1"]}` },
         body: JSON.stringify({
           sku: "RE-VRC-23-1234",
           shareId: "SHR001",
@@ -393,7 +454,7 @@ describe("Sync Server Endpoints", () => {
 
     it("should overwrite an existing note when pushed with a newer updatedAt and sync to connected users via pull", async () => {
       const storage = new MockStorageAdapter();
-      seedSession(storage, { id: "SHR001", sku: "RE-VRC-23-1234", adminDeviceId: "dev-1", memberDeviceIds: ["dev-2"] });
+      const tokens = await seedSession(storage, { id: "SHR001", sku: "RE-VRC-23-1234", adminDeviceId: "dev-1", memberDeviceIds: ["dev-2"] });
       const app = createSyncApp(storage);
 
       const originalNote: IncidentNoteRecord = {
@@ -414,7 +475,7 @@ describe("Sync Server Endpoints", () => {
 
       await app.request("/api/sync/push", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokens["dev-1"]}` },
         body: JSON.stringify({
           sku: "RE-VRC-23-1234",
           shareId: "SHR001",
@@ -425,7 +486,9 @@ describe("Sync Server Endpoints", () => {
 
       // Connected user pulls version 1
       const pull1 = await (
-        await app.request("/api/sync/pull?sku=RE-VRC-23-1234&since=0&shareId=SHR001&deviceId=dev-2")
+        await app.request("/api/sync/pull?sku=RE-VRC-23-1234&since=0&shareId=SHR001&deviceId=dev-2", {
+          headers: { Authorization: `Bearer ${tokens["dev-2"]}` },
+        })
       ).json();
       assert.strictEqual(pull1.latestVersion, 1);
       assert.strictEqual(pull1.changes.length, 1);
@@ -444,7 +507,7 @@ describe("Sync Server Endpoints", () => {
 
       const pushEditRes = await app.request("/api/sync/push", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokens["dev-1"]}` },
         body: JSON.stringify({
           sku: "RE-VRC-23-1234",
           shareId: "SHR001",
@@ -458,7 +521,9 @@ describe("Sync Server Endpoints", () => {
 
       // Connected user pulls since version 1 and receives the overwritten note
       const pull2 = await (
-        await app.request("/api/sync/pull?sku=RE-VRC-23-1234&since=1&shareId=SHR001&deviceId=dev-2")
+        await app.request("/api/sync/pull?sku=RE-VRC-23-1234&since=1&shareId=SHR001&deviceId=dev-2", {
+          headers: { Authorization: `Bearer ${tokens["dev-2"]}` },
+        })
       ).json();
       assert.strictEqual(pull2.latestVersion, 2);
       assert.strictEqual(pull2.changes.length, 1);
@@ -485,12 +550,12 @@ describe("Sync Server Endpoints", () => {
           adminRefereeName: "Alice",
         }),
       });
-      const { session: sessionA } = await createA.json();
+      const { session: sessionA, sessionToken: aliceToken } = await createA.json();
 
       // Alice pushes a private note into session A
       const pushA = await app.request("/api/sync/push", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceToken}` },
         body: JSON.stringify({
           sku: "RE-VRC-23-1234",
           shareId: sessionA.id,
@@ -526,12 +591,13 @@ describe("Sync Server Endpoints", () => {
           force: true,
         }),
       });
-      const { session: sessionB } = await createB.json();
+      const { session: sessionB, sessionToken: intruderToken } = await createB.json();
       assert.notStrictEqual(sessionB.id, sessionA.id);
 
       // Intruder pulls from session B -> must NOT see Alice's notes
       const pullB = await app.request(
-        `/api/sync/pull?sku=RE-VRC-23-1234&since=0&shareId=${sessionB.id}&deviceId=dev-intruder`
+        `/api/sync/pull?sku=RE-VRC-23-1234&since=0&shareId=${sessionB.id}&deviceId=dev-intruder`,
+        { headers: { Authorization: `Bearer ${intruderToken}` } }
       );
       assert.strictEqual(pullB.status, 200);
       const pullBJson = await pullB.json();
@@ -539,14 +605,15 @@ describe("Sync Server Endpoints", () => {
 
       // Intruder cannot pull from session A either
       const pullIntruderA = await app.request(
-        `/api/sync/pull?sku=RE-VRC-23-1234&since=0&shareId=${sessionA.id}&deviceId=dev-intruder`
+        `/api/sync/pull?sku=RE-VRC-23-1234&since=0&shareId=${sessionA.id}&deviceId=dev-intruder`,
+        { headers: { Authorization: `Bearer ${intruderToken}` } }
       );
       assert.strictEqual(pullIntruderA.status, 403);
 
       // Intruder tries to overwrite Alice's note ID from session B -> Alice's note remains unchanged
       await app.request("/api/sync/push", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${intruderToken}` },
         body: JSON.stringify({
           sku: "RE-VRC-23-1234",
           shareId: sessionB.id,
@@ -571,7 +638,8 @@ describe("Sync Server Endpoints", () => {
       });
 
       const pullA = await app.request(
-        `/api/sync/pull?sku=RE-VRC-23-1234&since=0&shareId=${sessionA.id}&deviceId=dev-alice`
+        `/api/sync/pull?sku=RE-VRC-23-1234&since=0&shareId=${sessionA.id}&deviceId=dev-alice`,
+        { headers: { Authorization: `Bearer ${aliceToken}` } }
       );
       const pullAJson = await pullA.json();
       assert.strictEqual(pullAJson.changes.length, 1);
@@ -582,13 +650,13 @@ describe("Sync Server Endpoints", () => {
       const storage = new MockStorageAdapter();
       const tenDaysAgo = Date.now() - 10 * 24 * 60 * 60 * 1000;
       const thirtyOneDaysAgo = Date.now() - 31 * 24 * 60 * 60 * 1000;
-      seedSession(storage, {
+      const actTokens = await seedSession(storage, {
         id: "ACT001",
         sku: "RE-VRC-23-1234",
         adminDeviceId: "dev-1",
         updatedAt: tenDaysAgo,
       });
-      seedSession(storage, {
+      const expTokens = await seedSession(storage, {
         id: "EXP001",
         sku: "RE-VRC-23-1234",
         adminDeviceId: "dev-1",
@@ -597,14 +665,16 @@ describe("Sync Server Endpoints", () => {
       const app = createSyncApp(storage);
 
       // Passive pull does not refresh updatedAt
-      const pullActive = await app.request("/api/sync/pull?sku=RE-VRC-23-1234&since=0&shareId=ACT001&deviceId=dev-1");
+      const pullActive = await app.request("/api/sync/pull?sku=RE-VRC-23-1234&since=0&shareId=ACT001&deviceId=dev-1", {
+        headers: { Authorization: `Bearer ${actTokens["dev-1"]}` },
+      });
       assert.strictEqual(pullActive.status, 200);
       assert.strictEqual(storage.shareSessions[0].updatedAt, tenDaysAgo);
 
       // Non-empty push refreshes updatedAt
       const pushActive = await app.request("/api/sync/push", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${actTokens["dev-1"]}` },
         body: JSON.stringify({
           sku: "RE-VRC-23-1234",
           shareId: "ACT001",
@@ -631,14 +701,16 @@ describe("Sync Server Endpoints", () => {
       assert.ok(storage.shareSessions[0].updatedAt > tenDaysAgo);
 
       // Pull against expired session returns 410 { expired: true, ended: true }
-      const pullExpired = await app.request("/api/sync/pull?sku=RE-VRC-23-1234&since=0&shareId=EXP001&deviceId=dev-1");
+      const pullExpired = await app.request("/api/sync/pull?sku=RE-VRC-23-1234&since=0&shareId=EXP001&deviceId=dev-1", {
+        headers: { Authorization: `Bearer ${expTokens["dev-1"]}` },
+      });
       assert.strictEqual(pullExpired.status, 410);
       const pullExpiredJson = await pullExpired.json();
       assert.strictEqual(pullExpiredJson.expired, true);
       assert.strictEqual(pullExpiredJson.ended, true);
 
       // Re-seed expired session and verify push also returns 410
-      seedSession(storage, {
+      const exp2Tokens = await seedSession(storage, {
         id: "EXP002",
         sku: "RE-VRC-23-1234",
         adminDeviceId: "dev-1",
@@ -646,7 +718,7 @@ describe("Sync Server Endpoints", () => {
       });
       const pushExpired = await app.request("/api/sync/push", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${exp2Tokens["dev-1"]}` },
         body: JSON.stringify({
           sku: "RE-VRC-23-1234",
           shareId: "EXP002",
@@ -676,8 +748,9 @@ describe("Sync Server Endpoints", () => {
           adminRefereeName: "Alice",
         }),
       });
-      const { session } = await createRes.json();
+      const { session, sessionToken: aliceToken } = await createRes.json();
       const shareId = session.id as string;
+      const memberTokens: Record<string, string> = { "dev-alice": aliceToken };
 
       for (const member of [
         { deviceId: "dev-bob", refereeName: "Bob" },
@@ -689,12 +762,14 @@ describe("Sync Server Endpoints", () => {
           body: JSON.stringify({ shareId, ...member }),
         });
         assert.strictEqual(joinRes.status, 200);
+        const joinJson = await joinRes.json();
+        memberTokens[member.deviceId] = joinJson.sessionToken;
       }
 
       // Alice pushes a note flagged forJudges: true
       const push1 = await app.request("/api/sync/push", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${memberTokens["dev-alice"]}` },
         body: JSON.stringify({
           sku,
           shareId,
@@ -724,7 +799,9 @@ describe("Sync Server Endpoints", () => {
 
       // Bob pulls and receives forJudges: true and reports: []
       const bobPull1 = await (
-        await app.request(`/api/sync/pull?sku=${sku}&since=0&shareId=${shareId}&deviceId=dev-bob`)
+        await app.request(`/api/sync/pull?sku=${sku}&since=0&shareId=${shareId}&deviceId=dev-bob`, {
+          headers: { Authorization: `Bearer ${memberTokens["dev-bob"]}` },
+        })
       ).json();
       assert.strictEqual(bobPull1.changes.length, 1);
       assert.strictEqual(bobPull1.changes[0].forJudges, true);
@@ -733,7 +810,7 @@ describe("Sync Server Endpoints", () => {
       // Bob reports the note
       const bobReportPush = await app.request("/api/sync/push", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${memberTokens["dev-bob"]}` },
         body: JSON.stringify({
           sku,
           shareId,
@@ -758,7 +835,7 @@ describe("Sync Server Endpoints", () => {
       // Carol concurrently reports the note (with an older timestamp) before pulling Bob's report
       const carolReportPush = await app.request("/api/sync/push", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${memberTokens["dev-carol"]}` },
         body: JSON.stringify({
           sku,
           shareId,
@@ -782,7 +859,9 @@ describe("Sync Server Endpoints", () => {
 
       // Admin Alice pulls since version 1 and receives BOTH Bob's and Carol's reports
       const alicePull = await (
-        await app.request(`/api/sync/pull?sku=${sku}&since=1&shareId=${shareId}&deviceId=dev-alice`)
+        await app.request(`/api/sync/pull?sku=${sku}&since=1&shareId=${shareId}&deviceId=dev-alice`, {
+          headers: { Authorization: `Bearer ${memberTokens["dev-alice"]}` },
+        })
       ).json();
       assert.strictEqual(alicePull.changes.length, 1);
       assert.strictEqual(alicePull.changes[0].forJudges, true);
@@ -794,7 +873,7 @@ describe("Sync Server Endpoints", () => {
       // Alice toggles forJudges to false; Bob pulls and sees forJudges: false while reports remain intact
       const aliceTogglePush = await app.request("/api/sync/push", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${memberTokens["dev-alice"]}` },
         body: JSON.stringify({
           sku,
           shareId,
@@ -812,7 +891,8 @@ describe("Sync Server Endpoints", () => {
 
       const bobPull2 = await (
         await app.request(
-          `/api/sync/pull?sku=${sku}&since=${alicePull.latestVersion}&shareId=${shareId}&deviceId=dev-bob`
+          `/api/sync/pull?sku=${sku}&since=${alicePull.latestVersion}&shareId=${shareId}&deviceId=dev-bob`,
+          { headers: { Authorization: `Bearer ${memberTokens["dev-bob"]}` } }
         )
       ).json();
       assert.strictEqual(bobPull2.changes.length, 1);
@@ -835,7 +915,7 @@ describe("Sync Server Endpoints", () => {
           adminRefereeName: "Alice",
         }),
       });
-      const { session } = await createRes.json();
+      const { session, sessionToken: aliceToken } = await createRes.json();
       const shareId = session.id as string;
 
       const joinRes = await app.request("/api/share/join", {
@@ -844,11 +924,12 @@ describe("Sync Server Endpoints", () => {
         body: JSON.stringify({ shareId, deviceId: "dev-bob", refereeName: "Bob" }),
       });
       assert.strictEqual(joinRes.status, 200);
+      const { sessionToken: bobToken } = await joinRes.json();
 
       // Alice creates note
       await app.request("/api/sync/push", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceToken}` },
         body: JSON.stringify({
           sku,
           shareId,
@@ -876,7 +957,9 @@ describe("Sync Server Endpoints", () => {
       });
 
       const bobPull1 = await (
-        await app.request(`/api/sync/pull?sku=${sku}&since=0&shareId=${shareId}&deviceId=dev-bob`)
+        await app.request(`/api/sync/pull?sku=${sku}&since=0&shareId=${shareId}&deviceId=dev-bob`, {
+          headers: { Authorization: `Bearer ${bobToken}` },
+        })
       ).json();
       assert.deepStrictEqual(bobPull1.changes[0].editHistory, []);
 
@@ -892,7 +975,7 @@ describe("Sync Server Endpoints", () => {
       };
       await app.request("/api/sync/push", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${aliceToken}` },
         body: JSON.stringify({
           sku,
           shareId,
@@ -920,7 +1003,7 @@ describe("Sync Server Endpoints", () => {
       };
       await app.request("/api/sync/push", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${bobToken}` },
         body: JSON.stringify({
           sku,
           shareId,
@@ -938,7 +1021,9 @@ describe("Sync Server Endpoints", () => {
 
       // Both devices pull since version 1 and see merged editHistory while preserving Alice's newer state
       const alicePull = await (
-        await app.request(`/api/sync/pull?sku=${sku}&since=1&shareId=${shareId}&deviceId=dev-alice`)
+        await app.request(`/api/sync/pull?sku=${sku}&since=1&shareId=${shareId}&deviceId=dev-alice`, {
+          headers: { Authorization: `Bearer ${aliceToken}` },
+        })
       ).json();
       assert.strictEqual(alicePull.changes.length, 1);
       assert.strictEqual(alicePull.changes[0].notes, "Updated by Alice");

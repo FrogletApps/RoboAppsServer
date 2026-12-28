@@ -182,6 +182,7 @@ export interface SyncPushPayload {
   sku: string;
   deviceId: string;
   shareId?: string;
+  sessionToken?: string;
   changes: IncidentNoteRecord[];
 }
 
@@ -199,6 +200,7 @@ export interface ShareParticipant {
   role: ShareParticipantRole;
   joinedAt: number;
   previousNames?: string[];
+  tokenHash?: string;
 }
 
 export interface ShareSessionRecord {
@@ -238,6 +240,7 @@ export interface StorageAdapter {
   createShareSession(session: ShareSessionRecord): Promise<ShareSessionRecord>;
   getShareSession(id: string): Promise<ShareSessionRecord | null>;
   getActiveSharesForSku(sku: string): Promise<ShareSessionRecord[]>;
+  getShareSessionsForDevice?(deviceId: string): Promise<ShareSessionRecord[]>;
   addParticipant(shareId: string, participant: ShareParticipant): Promise<ShareSessionRecord | null>;
   updateParticipantName(
     deviceId: string,

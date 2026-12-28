@@ -409,6 +409,21 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
     return rows.map((r) => this.mapShareRow(r));
   }
 
+  async getShareSessionsForDevice(deviceId: string): Promise<ShareSessionRecord[]> {
+    // Optimize session lookup in SQLite by searching for deviceId inside participantsJson or adminDeviceId
+    const escapedDeviceId = JSON.stringify(deviceId)
+      .slice(1, -1)
+      .replace(/\\/g, "\\\\")
+      .replace(/%/g, "\\%")
+      .replace(/_/g, "\\_");
+    const rows = this.db
+      .prepare("SELECT * FROM share_sessions WHERE adminDeviceId = ? OR participantsJson LIKE ? ESCAPE '\\'")
+      .all(deviceId, `%"deviceId":"${escapedDeviceId}"%`) as any[];
+    return rows
+      .map((r) => this.mapShareRow(r))
+      .filter((s) => s.participants.some((p) => p.deviceId === deviceId) || s.adminDeviceId === deviceId);
+  }
+
   async addParticipant(shareId: string, participant: ShareParticipant): Promise<ShareSessionRecord | null> {
     const session = await this.getShareSession(shareId);
     if (!session) return null;
@@ -432,6 +447,7 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
         role: preservedRole,
         previousNames,
         joinedAt: participant.joinedAt,
+        ...(participant.tokenHash ? { tokenHash: participant.tokenHash } : {}),
       };
       if (session.adminDeviceId === participant.deviceId) {
         session.adminRefereeName = newName;
@@ -467,14 +483,7 @@ export class LocalSqliteAdapter implements StorageAdapter, PhotoBlobStore {
         targetSessions.push(s);
       }
     } else {
-      // Optimize session lookup in SQLite by searching for deviceId inside participantsJson or adminDeviceId
-      const escapedDeviceId = JSON.stringify(deviceId).slice(1, -1).replace(/\\/g, "\\\\").replace(/%/g, "\\%").replace(/_/g, "\\_");
-      const rows = this.db.prepare(
-        "SELECT * FROM share_sessions WHERE adminDeviceId = ? OR participantsJson LIKE ? ESCAPE '\\'"
-      ).all(deviceId, `%"deviceId":"${escapedDeviceId}"%`) as any[];
-      targetSessions = rows
-        .map((r) => this.mapShareRow(r))
-        .filter((s) => s.participants.some((p) => p.deviceId === deviceId) || s.adminDeviceId === deviceId);
+      targetSessions = await this.getShareSessionsForDevice(deviceId);
     }
 
     const updatedSessions: ShareSessionRecord[] = [];

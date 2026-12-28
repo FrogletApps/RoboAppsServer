@@ -149,7 +149,7 @@ async function createSessionWithMembers(
   sku: string,
   adminDeviceId: string,
   memberDeviceIds: string[] = []
-): Promise<string> {
+): Promise<{ shareId: string; tokens: Record<string, string> }> {
   const createRes = await app.request("/api/share/create", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -161,7 +161,8 @@ async function createSessionWithMembers(
     }),
   });
   assert.strictEqual(createRes.status, 200);
-  const { session } = await createRes.json();
+  const { session, sessionToken: adminToken } = await createRes.json();
+  const tokens: Record<string, string> = { [adminDeviceId]: adminToken };
 
   for (const memberId of memberDeviceIds) {
     const joinRes = await app.request("/api/share/join", {
@@ -174,9 +175,11 @@ async function createSessionWithMembers(
       }),
     });
     assert.strictEqual(joinRes.status, 200);
+    const joinJson = await joinRes.json();
+    tokens[memberId] = joinJson.sessionToken;
   }
 
-  return session.id as string;
+  return { shareId: session.id as string, tokens };
 }
 
 class FakeWebSocket {
@@ -276,10 +279,10 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
     await storage.init();
     const app = createSyncApp(storage);
 
-    const shareId = await createSessionWithMembers(app, "RE-VRC-26-5010", "dev-alice");
+    const { shareId, tokens } = await createSessionWithMembers(app, "RE-VRC-26-5010", "dev-alice");
 
     const eventsRes = await app.request(
-      `/api/share/events?shareId=${shareId}&deviceId=dev-alice`
+      `/api/share/events?shareId=${shareId}&deviceId=dev-alice&sessionToken=${encodeURIComponent(tokens["dev-alice"])}`
     );
     assert.strictEqual(eventsRes.status, 501);
     const eventsJson = await eventsRes.json();
@@ -288,7 +291,10 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
 
     const pushRes = await app.request("/api/sync/push", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${tokens["dev-alice"]}`,
+      },
       body: JSON.stringify({
         sku: "RE-VRC-26-5010",
         shareId,
@@ -299,7 +305,8 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
     assert.strictEqual(pushRes.status, 200);
 
     const pullRes = await app.request(
-      `/api/sync/pull?sku=RE-VRC-26-5010&shareId=${shareId}&deviceId=dev-alice&since=0`
+      `/api/sync/pull?sku=RE-VRC-26-5010&shareId=${shareId}&deviceId=dev-alice&since=0`,
+      { headers: { Authorization: `Bearer ${tokens["dev-alice"]}` } }
     );
     assert.strictEqual(pullRes.status, 200);
     const pullJson = await pullRes.json();
@@ -312,9 +319,13 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
     await storage.init();
     const hub = new InMemoryShareEventHub({ heartbeatIntervalMs: 0, maxConnectionsPerSession: 2 });
     const app = createSyncApp(storage, undefined, { shareEvents: hub });
+    const strictApp = createSyncApp(storage, undefined, {
+      shareEvents: hub,
+      shareAuthMode: "strict",
+    });
 
-    const shareA = await createSessionWithMembers(app, "RE-VRC-26-1001", "dev-alice");
-    const shareB = await createSessionWithMembers(app, "RE-VRC-26-1002", "dev-carol");
+    const { shareId: shareA, tokens: tokensA } = await createSessionWithMembers(app, "RE-VRC-26-1001", "dev-alice");
+    const { shareId: shareB } = await createSessionWithMembers(app, "RE-VRC-26-1002", "dev-carol");
 
     try {
       // Missing params -> 400
@@ -322,51 +333,69 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
       assert.strictEqual((await app.request(`/api/share/events?shareId=${shareA}`)).status, 400);
       assert.strictEqual((await app.request("/api/share/events?deviceId=dev-alice")).status, 400);
 
+      // Missing token -> 401 in strict mode
+      assert.strictEqual(
+        (await strictApp.request(`/api/share/events?shareId=${shareA}&deviceId=dev-alice`)).status,
+        401
+      );
+
+      // Invalid token -> 401
+      assert.strictEqual(
+        (
+          await app.request(
+            `/api/share/events?shareId=${shareA}&deviceId=dev-alice&sessionToken=wrong-token`
+          )
+        ).status,
+        401
+      );
+
       // Unknown shareId -> 404
       const notFoundRes = await app.request(
-        "/api/share/events?shareId=ZZZZZZ&deviceId=dev-alice"
+        `/api/share/events?shareId=ZZZZZZ&deviceId=dev-alice&sessionToken=${encodeURIComponent(tokensA["dev-alice"])}`
       );
       assert.strictEqual(notFoundRes.status, 404);
       assert.strictEqual((await notFoundRes.json()).ended, true);
 
       // Non-member -> 403
       const intruderRes = await app.request(
-        `/api/share/events?shareId=${shareA}&deviceId=dev-intruder`
+        `/api/share/events?shareId=${shareA}&deviceId=dev-intruder&sessionToken=${encodeURIComponent(tokensA["dev-alice"])}`
       );
       assert.strictEqual(intruderRes.status, 403);
 
       // Member of session A cannot subscribe to session B -> 403
       const crossRes = await app.request(
-        `/api/share/events?shareId=${shareB}&deviceId=dev-alice`
+        `/api/share/events?shareId=${shareB}&deviceId=dev-alice&sessionToken=${encodeURIComponent(tokensA["dev-alice"])}`
       );
       assert.strictEqual(crossRes.status, 403);
 
       // Mismatched optional sku -> 403
       const skuMismatchRes = await app.request(
-        `/api/share/events?shareId=${shareA}&deviceId=dev-alice&sku=RE-VRC-26-9999`
+        `/api/share/events?shareId=${shareA}&deviceId=dev-alice&sku=RE-VRC-26-9999&sessionToken=${encodeURIComponent(tokensA["dev-alice"])}`
       );
       assert.strictEqual(skuMismatchRes.status, 403);
 
-      // Connection cap -> 429
+      // Connection cap -> 429 (test both Authorization: Bearer and X-Share-Token transports)
       const conn1 = await app.request(
-        `/api/share/events?shareId=${shareA}&deviceId=dev-alice`
+        `/api/share/events?shareId=${shareA}&deviceId=dev-alice`,
+        { headers: { Authorization: `Bearer ${tokensA["dev-alice"]}` } }
       );
       const conn2 = await app.request(
-        `/api/share/events?shareId=${shareA}&deviceId=dev-alice`
+        `/api/share/events?shareId=${shareA}&deviceId=dev-alice`,
+        { headers: { "X-Share-Token": tokensA["dev-alice"] } }
       );
       assert.strictEqual(conn1.status, 200);
       assert.strictEqual(conn2.status, 200);
       const reader1 = new SseReader(conn1);
       const reader2 = new SseReader(conn2);
       const cappedRes = await app.request(
-        `/api/share/events?shareId=${shareA}&deviceId=dev-alice`
+        `/api/share/events?shareId=${shareA}&deviceId=dev-alice&sessionToken=${encodeURIComponent(tokensA["dev-alice"])}`
       );
       assert.strictEqual(cappedRes.status, 429);
       await reader1.cancel();
       await reader2.cancel();
 
       // Expired session -> 410
-      const expiredShare = await createSessionWithMembers(app, "RE-VRC-26-EXPD", "dev-exp");
+      const { shareId: expiredShare, tokens: expTokens } = await createSessionWithMembers(app, "RE-VRC-26-EXPD", "dev-exp");
       const sess = await storage.getShareSession(expiredShare);
       assert.ok(sess);
       // Force updatedAt back > 30 days
@@ -375,7 +404,7 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
         .run(Date.now() - 35 * 24 * 60 * 60 * 1000, expiredShare);
 
       const expiredRes = await app.request(
-        `/api/share/events?shareId=${expiredShare}&deviceId=dev-exp`
+        `/api/share/events?shareId=${expiredShare}&deviceId=dev-exp&sessionToken=${encodeURIComponent(expTokens["dev-exp"])}`
       );
       assert.strictEqual(expiredRes.status, 410);
       const expiredJson = await expiredRes.json();
@@ -393,17 +422,17 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
     const hub = new InMemoryShareEventHub({ heartbeatIntervalMs: 0 });
     const app = createSyncApp(storage, photoStore, { shareEvents: hub });
 
-    const shareA = await createSessionWithMembers(app, "RE-VRC-26-2001", "dev-alice", ["dev-bob"]);
-    const shareB = await createSessionWithMembers(app, "RE-VRC-26-2002", "dev-carol");
+    const { shareId: shareA, tokens: tokensA } = await createSessionWithMembers(app, "RE-VRC-26-2001", "dev-alice", ["dev-bob"]);
+    const { shareId: shareB, tokens: tokensB } = await createSessionWithMembers(app, "RE-VRC-26-2002", "dev-carol");
 
     const resAlice = await app.request(
-      `/api/share/events?shareId=${shareA.toLowerCase()}&deviceId=dev-alice`
+      `/api/share/events?shareId=${shareA.toLowerCase()}&deviceId=dev-alice&sessionToken=${encodeURIComponent(tokensA["dev-alice"])}`
     );
     const resBob = await app.request(
-      `/api/share/events?shareId=${shareA}&deviceId=dev-bob`
+      `/api/share/events?shareId=${shareA}&deviceId=dev-bob&sessionToken=${encodeURIComponent(tokensA["dev-bob"])}`
     );
     const resCarol = await app.request(
-      `/api/share/events?shareId=${shareB}&deviceId=dev-carol`
+      `/api/share/events?shareId=${shareB}&deviceId=dev-carol&sessionToken=${encodeURIComponent(tokensB["dev-carol"])}`
     );
 
     assert.strictEqual(resAlice.status, 200);
@@ -429,7 +458,7 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
       // Empty push should NOT broadcast
       const emptyPush = await app.request("/api/sync/push", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokensA["dev-alice"]}` },
         body: JSON.stringify({
           sku: "RE-VRC-26-2001",
           shareId: shareA,
@@ -442,7 +471,7 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
       // Push note change -> Alice & Bob get notes_changed
       const pushRes = await app.request("/api/sync/push", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokensA["dev-alice"]}` },
         body: JSON.stringify({
           sku: "RE-VRC-26-2001",
           shareId: shareA,
@@ -463,7 +492,8 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
 
       // Polling /api/sync/pull continues to work identically alongside SSE
       const pullRes = await app.request(
-        `/api/sync/pull?sku=RE-VRC-26-2001&shareId=${shareA}&deviceId=dev-bob&since=0`
+        `/api/sync/pull?sku=RE-VRC-26-2001&shareId=${shareA}&deviceId=dev-bob&since=0`,
+        { headers: { Authorization: `Bearer ${tokensA["dev-bob"]}` } }
       );
       assert.strictEqual(pullRes.status, 200);
       const pullJson = await pullRes.json();
@@ -475,7 +505,7 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
         `/api/photos/upload?id=ph-rt-1&noteId=note-rt-1&sku=RE-VRC-26-2001&shareId=${shareA}&deviceId=dev-alice`,
         {
           method: "POST",
-          headers: { "Content-Type": "image/jpeg" },
+          headers: { "Content-Type": "image/jpeg", Authorization: `Bearer ${tokensA["dev-alice"]}` },
           body: makeFakeJpeg(128),
         }
       );
@@ -490,7 +520,7 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
       // Delete photo -> photo_changed (deleted)
       const delRes = await app.request(
         `/api/photos/ph-rt-1?sku=RE-VRC-26-2001&shareId=${shareA}&deviceId=dev-bob`,
-        { method: "DELETE" }
+        { method: "DELETE", headers: { Authorization: `Bearer ${tokensA["dev-bob"]}` } }
       );
       assert.strictEqual(delRes.status, 200);
       const alicePhotoDel = await alice.nextEvent();
@@ -516,7 +546,7 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
       // Rename -> session_updated (renamed)
       const renameRes = await app.request("/api/share/update-name", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokensA["dev-bob"]}` },
         body: JSON.stringify({
           shareId: shareA,
           deviceId: "dev-bob",
@@ -533,7 +563,7 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
       // Update settings -> session_updated (settings_updated)
       const settingsRes = await app.request("/api/share/update-settings", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokensA["dev-alice"]}` },
         body: JSON.stringify({
           shareId: shareA,
           adminDeviceId: "dev-alice",
@@ -549,7 +579,7 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
       // Update role -> session_updated (role_updated)
       const roleRes = await app.request("/api/share/update-role", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokensA["dev-alice"]}` },
         body: JSON.stringify({
           shareId: shareA,
           adminDeviceId: "dev-alice",
@@ -571,7 +601,7 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
       // Transfer admin -> session_updated (admin_transferred)
       const transferRes = await app.request("/api/share/transfer-admin", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokensA["dev-alice"]}` },
         body: JSON.stringify({
           shareId: shareA,
           adminDeviceId: "dev-alice",
@@ -595,7 +625,7 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
       // Admin closes session A -> Alice & Bob receive session_closed and disconnect; Carol remains connected
       const closeRes = await app.request("/api/share/close", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokensA["dev-bob"]}` },
         body: JSON.stringify({
           shareId: shareA,
           adminDeviceId: "dev-bob",
@@ -622,19 +652,19 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
     const hub = new InMemoryShareEventHub({ heartbeatIntervalMs: 0 });
     const app = createSyncApp(storage, undefined, { shareEvents: hub });
 
-    const shareId = await createSessionWithMembers(app, "RE-VRC-26-3001", "dev-alice", [
+    const { shareId, tokens } = await createSessionWithMembers(app, "RE-VRC-26-3001", "dev-alice", [
       "dev-bob",
       "dev-carol",
     ]);
 
     const alice = new SseReader(
-      await app.request(`/api/share/events?shareId=${shareId}&deviceId=dev-alice`)
+      await app.request(`/api/share/events?shareId=${shareId}&deviceId=dev-alice&sessionToken=${encodeURIComponent(tokens["dev-alice"])}`)
     );
     const bob = new SseReader(
-      await app.request(`/api/share/events?shareId=${shareId}&deviceId=dev-bob`)
+      await app.request(`/api/share/events?shareId=${shareId}&deviceId=dev-bob&sessionToken=${encodeURIComponent(tokens["dev-bob"])}`)
     );
     const carol = new SseReader(
-      await app.request(`/api/share/events?shareId=${shareId}&deviceId=dev-carol`)
+      await app.request(`/api/share/events?shareId=${shareId}&deviceId=dev-carol&sessionToken=${encodeURIComponent(tokens["dev-carol"])}`)
     );
 
     try {
@@ -646,7 +676,7 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
       // Admin removes Bob -> Bob receives participant_removed and stream closes
       const kickRes = await app.request("/api/share/remove-participant", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokens["dev-alice"]}` },
         body: JSON.stringify({
           shareId,
           adminDeviceId: "dev-alice",
@@ -669,7 +699,7 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
       // Carol leaves -> Carol's stream closes, Alice receives session_updated (left)
       const carolLeave = await app.request("/api/share/leave", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokens["dev-carol"]}` },
         body: JSON.stringify({ shareId, deviceId: "dev-carol" }),
       });
       assert.strictEqual(carolLeave.status, 200);
@@ -683,7 +713,7 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
       // Admin leaves as last member -> session deleted, Alice receives session_closed & closes
       const adminLeave = await app.request("/api/share/leave", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokens["dev-alice"]}` },
         body: JSON.stringify({ shareId, deviceId: "dev-alice" }),
       });
       assert.strictEqual(adminLeave.status, 200);
@@ -695,9 +725,9 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
       assert.strictEqual(hub.getSubscriberCount(shareId), 0);
 
       // Expiration purge closes active subscribers with session_expired
-      const expShare = await createSessionWithMembers(app, "RE-VRC-26-3002", "dev-exp");
+      const { shareId: expShare, tokens: expTokens } = await createSessionWithMembers(app, "RE-VRC-26-3002", "dev-exp");
       const expReader = new SseReader(
-        await app.request(`/api/share/events?shareId=${expShare}&deviceId=dev-exp`)
+        await app.request(`/api/share/events?shareId=${expShare}&deviceId=dev-exp&sessionToken=${encodeURIComponent(expTokens["dev-exp"])}`)
       );
       await expReader.nextEvent();
       assert.strictEqual(hub.getSubscriberCount(expShare), 1);
@@ -714,10 +744,10 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
       assert.strictEqual(hub.getSubscriberCount(expShare), 0);
 
       // Client abort cleans up subscriber count cleanly
-      const abortShare = await createSessionWithMembers(app, "RE-VRC-26-3003", "dev-abort");
+      const { shareId: abortShare, tokens: abortTokens } = await createSessionWithMembers(app, "RE-VRC-26-3003", "dev-abort");
       const controller = new AbortController();
       const abortRes = await app.request(
-        `/api/share/events?shareId=${abortShare}&deviceId=dev-abort`,
+        `/api/share/events?shareId=${abortShare}&deviceId=dev-abort&sessionToken=${encodeURIComponent(abortTokens["dev-abort"])}`,
         { signal: controller.signal }
       );
       assert.strictEqual(abortRes.status, 200);
@@ -742,11 +772,11 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
     const notifier = new DurableObjectShareEventNotifier(namespace);
     const app = createSyncApp(storage, undefined, { shareEvents: notifier });
 
-    const shareId = await createSessionWithMembers(app, "RE-VRC-26-4001", "dev-alice", ["dev-bob"]);
+    const { shareId, tokens } = await createSessionWithMembers(app, "RE-VRC-26-4001", "dev-alice", ["dev-bob"]);
 
     // Non-WebSocket upgrade returns 426 with fallbackToPolling hint
     const httpRes = await app.request(
-      `/api/share/events?shareId=${shareId}&deviceId=dev-alice`
+      `/api/share/events?shareId=${shareId}&deviceId=dev-alice&sessionToken=${encodeURIComponent(tokens["dev-alice"])}`
     );
     assert.strictEqual(httpRes.status, 426);
     const httpJson = await httpRes.json();
@@ -755,7 +785,7 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
 
     // Disallowed Origin on WebSocket upgrade returns 403
     const badOriginRes = await app.request(
-      `/api/share/events?shareId=${shareId}&deviceId=dev-alice`,
+      `/api/share/events?shareId=${shareId}&deviceId=dev-alice&sessionToken=${encodeURIComponent(tokens["dev-alice"])}`,
       {
         headers: {
           Upgrade: "websocket",
@@ -767,7 +797,7 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
 
     // Authorized WebSocket upgrade succeeds and receives connected frame
     const wsAliceRes = await app.request(
-      `/api/share/events?shareId=${shareId}&deviceId=dev-alice`,
+      `/api/share/events?shareId=${shareId}&deviceId=dev-alice&sessionToken=${encodeURIComponent(tokens["dev-alice"])}`,
       {
         headers: {
           Upgrade: "websocket",
@@ -778,7 +808,7 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
     assert.strictEqual(wsAliceRes.status, 101);
 
     const wsBobRes = await app.request(
-      `/api/share/events?shareId=${shareId}&deviceId=dev-bob`,
+      `/api/share/events?shareId=${shareId}&deviceId=dev-bob&sessionToken=${encodeURIComponent(tokens["dev-bob"])}`,
       {
         headers: {
           Upgrade: "websocket",
@@ -802,7 +832,7 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
     // Note push broadcasts JSON frame to both sockets
     const pushRes = await app.request("/api/sync/push", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokens["dev-alice"]}` },
       body: JSON.stringify({
         sku: "RE-VRC-26-4001",
         shareId,
@@ -817,7 +847,7 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
     // Remove Bob -> Bob gets participant_removed and close code 4003
     const kickRes = await app.request("/api/share/remove-participant", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokens["dev-alice"]}` },
       body: JSON.stringify({
         shareId,
         adminDeviceId: "dev-alice",
@@ -860,7 +890,7 @@ describe("Real-time Share Session Notifications (SSE / WebSockets)", () => {
     const resilientApp = createSyncApp(storage, undefined, { shareEvents: failingNotifier });
     const resilientPush = await resilientApp.request("/api/sync/push", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${tokens["dev-alice"]}` },
       body: JSON.stringify({
         sku: "RE-VRC-26-4001",
         shareId,
