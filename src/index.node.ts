@@ -1,4 +1,5 @@
 import { serve } from "@hono/node-server";
+import { getConnInfo } from "@hono/node-server/conninfo";
 import {
   createSyncApp,
   purgeExpiredPhotos,
@@ -51,7 +52,12 @@ await runDailyPurge();
 const purgeTimer = setInterval(runDailyPurge, 24 * 60 * 60 * 1000);
 purgeTimer.unref?.();
 
-const app = createSyncApp(storage, storage, { shareEvents });
+const app = createSyncApp(storage, storage, {
+  shareEvents,
+  rateLimit: {
+    getClientIp: (c) => getConnInfo(c).remote.address,
+  },
+});
 
 const handleShutdown = () => {
   shareEvents.closeAll();

@@ -12,6 +12,7 @@ import type {
   D1Database,
   DurableObjectNamespace,
   R2Bucket,
+  RateLimit,
   ScheduledController,
 } from "@cloudflare/workers-types";
 
@@ -30,6 +31,14 @@ export interface Env {
   VEX_API_KEY?: string;
   ALLOWED_ORIGINS?: string;
   CORS_ORIGIN?: string;
+  RL_SHARE_CREATE?: RateLimit;
+  RL_SHARE_LOOKUP?: RateLimit;
+  RL_VEXEVENTS_REFRESH?: RateLimit;
+  RL_VEXEVENTS?: RateLimit;
+  RL_PHOTO_UPLOAD?: RateLimit;
+  RL_SYNC?: RateLimit;
+  RATE_LIMIT_ENABLED?: string;
+  TRUST_PROXY?: string;
 }
 
 let cachedApp: ReturnType<typeof createSyncApp> | null = null;

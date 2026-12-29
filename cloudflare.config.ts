@@ -50,6 +50,30 @@ export default defineConfig((ctx) => {
             PHOTOS_BUCKET: bindings.r2({
               name: "roboref-images",
             }),
+            RL_SHARE_CREATE: bindings.rateLimit({
+              namespace: "1001",
+              simple: { limit: 10, period: 60 },
+            }),
+            RL_SHARE_LOOKUP: bindings.rateLimit({
+              namespace: "1002",
+              simple: { limit: 30, period: 60 },
+            }),
+            RL_VEXEVENTS_REFRESH: bindings.rateLimit({
+              namespace: "1003",
+              simple: { limit: 10, period: 60 },
+            }),
+            RL_VEXEVENTS: bindings.rateLimit({
+              namespace: "1004",
+              simple: { limit: 120, period: 60 },
+            }),
+            RL_PHOTO_UPLOAD: bindings.rateLimit({
+              namespace: "1005",
+              simple: { limit: 60, period: 60 },
+            }),
+            RL_SYNC: bindings.rateLimit({
+              namespace: "1006",
+              simple: { limit: 300, period: 60 },
+            }),
           },
         },
       };
@@ -100,6 +124,30 @@ export default defineConfig((ctx) => {
             }),
             PHOTOS_BUCKET: bindings.r2({
               name: "roboref-images-test",
+            }),
+            RL_SHARE_CREATE: bindings.rateLimit({
+              namespace: "2001",
+              simple: { limit: 10, period: 60 },
+            }),
+            RL_SHARE_LOOKUP: bindings.rateLimit({
+              namespace: "2002",
+              simple: { limit: 30, period: 60 },
+            }),
+            RL_VEXEVENTS_REFRESH: bindings.rateLimit({
+              namespace: "2003",
+              simple: { limit: 10, period: 60 },
+            }),
+            RL_VEXEVENTS: bindings.rateLimit({
+              namespace: "2004",
+              simple: { limit: 120, period: 60 },
+            }),
+            RL_PHOTO_UPLOAD: bindings.rateLimit({
+              namespace: "2005",
+              simple: { limit: 60, period: 60 },
+            }),
+            RL_SYNC: bindings.rateLimit({
+              namespace: "2006",
+              simple: { limit: 300, period: 60 },
             }),
           },
         },

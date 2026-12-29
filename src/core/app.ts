@@ -22,6 +22,18 @@ import { resolveServerName, SERVER_VERSION } from "./version.js";
 import { VexEventsProxyCache, type VexEventsCacheOptions } from "./vexevents-cache.js";
 import type { ShareEventNotifier } from "./realtime.js";
 import {
+  DEFAULT_RATE_LIMITS,
+  InMemoryRateLimiter,
+  checkRateLimit,
+  isVexEventsCacheBypass,
+  resolveClientIp,
+  resolveRateLimitTier,
+  type RateLimitBindings,
+  type RateLimitOptions,
+  type RateLimitRule,
+  type RateLimitTier,
+} from "./rate-limit.js";
+import {
   ADMIN_CANNOT_LEAVE_WITH_ACTIVE_PARTICIPANTS,
   CANNOT_DEMOTE_LAST_ADMIN,
   CANNOT_TRANSFER_ADMIN_TO_SELF,
@@ -40,7 +52,15 @@ import {
   type ShareAuthMode,
 } from "./share-auth.js";
 
-export { isSessionAdmin, resolveShareAuthMode, type ShareAuthMode };
+export {
+  DEFAULT_RATE_LIMITS,
+  isSessionAdmin,
+  resolveShareAuthMode,
+  type RateLimitOptions,
+  type RateLimitRule,
+  type RateLimitTier,
+  type ShareAuthMode,
+};
 
 const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,64}$/;
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -163,7 +183,7 @@ export async function purgeExpiredSessions(
 }
 
 export interface AppEnv {
-  Bindings?: {
+  Bindings?: RateLimitBindings & {
     DB?: any;
     PHOTOS_BUCKET?: any;
     SHARE_SESSION_HUB?: any;
@@ -176,6 +196,8 @@ export interface AppEnv {
     VEX_API_KEY?: string;
     ALLOWED_ORIGINS?: string;
     CORS_ORIGIN?: string;
+    RATE_LIMIT_ENABLED?: string;
+    TRUST_PROXY?: string;
   };
   Variables: {
     storage: StorageAdapter;
@@ -402,6 +424,7 @@ export interface SyncAppOptions {
   maxShareCodeAttempts?: number;
   shareAuthMode?: ShareAuthMode;
   generateSessionToken?: () => string;
+  rateLimit?: RateLimitOptions | false;
 }
 
 export function createSyncApp(
@@ -411,6 +434,11 @@ export function createSyncApp(
 ) {
   const app = new Hono<AppEnv>();
   const shareEvents = options?.shareEvents;
+  const rateLimitOptions = options?.rateLimit === false ? undefined : options?.rateLimit;
+  const inMemoryRateLimiter = new InMemoryRateLimiter({
+    maxEntries: rateLimitOptions?.maxEntries,
+    now: rateLimitOptions?.now,
+  });
 
   async function dispatchRealtime(c: any, action: () => Promise<void> | void): Promise<void> {
     if (!shareEvents) return;
@@ -499,9 +527,47 @@ export function createSyncApp(
         "Cache-Control",
         "Pragma",
       ],
-      exposeHeaders: ["X-Server-Version", "X-Share-Auth-Mode"],
+      exposeHeaders: ["X-Server-Version", "X-Share-Auth-Mode", "Retry-After"],
     });
     return corsHandler(c, next);
+  });
+
+  // Tiered per-IP rate limiting middleware (Cloudflare Rate Limit bindings with in-memory fallback)
+  app.use("*", async (c, next) => {
+    const rawEnabled =
+      c.env?.RATE_LIMIT_ENABLED ??
+      (typeof process !== "undefined" ? process.env?.RATE_LIMIT_ENABLED : undefined);
+    const normalizedEnabled = typeof rawEnabled === "string" ? rawEnabled.trim().toLowerCase() : "";
+    if (
+      options?.rateLimit === false ||
+      rateLimitOptions?.enabled === false ||
+      normalizedEnabled === "false" ||
+      normalizedEnabled === "0"
+    ) {
+      await next();
+      return;
+    }
+
+    const tier = resolveRateLimitTier(
+      c.req.method,
+      c.req.path,
+      new URL(c.req.url),
+      c.req.header("Cache-Control")
+    );
+    if (!tier) {
+      await next();
+      return;
+    }
+
+    const rule = rateLimitOptions?.limits?.[tier] ?? DEFAULT_RATE_LIMITS[tier];
+    const clientIp = resolveClientIp(c, rateLimitOptions);
+    const result = await checkRateLimit(c, tier, clientIp, rule, inMemoryRateLimiter);
+    if (!result.allowed) {
+      c.header("Retry-After", String(result.retryAfterSeconds));
+      return c.json({ error: "Too many requests", retryAfter: result.retryAfterSeconds }, 429);
+    }
+
+    await next();
   });
 
   // Attach storage adapter & optional photo blob store to request context
@@ -572,10 +638,7 @@ export function createSyncApp(
       return c.json({ error: "Invalid path specified" }, 400);
     }
     const url = new URL(c.req.url);
-    const refreshParam = url.searchParams.get("refresh");
-    const forceRefresh =
-      (refreshParam !== null && refreshParam !== "0" && refreshParam !== "false") ||
-      Boolean(c.req.header("Cache-Control")?.toLowerCase().includes("no-cache"));
+    const forceRefresh = isVexEventsCacheBypass(url, c.req.header("Cache-Control"));
 
     const cleanSearchParams = new URLSearchParams(url.searchParams);
     cleanSearchParams.delete("refresh");

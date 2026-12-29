@@ -269,7 +269,7 @@ describe("Secure Share Server Endpoints", () => {
 
   it("POST /api/share/create generates cryptographically secure unique share codes matching exact format", async () => {
     const storage = new MockShareStorageAdapter();
-    const app = createSyncApp(storage);
+    const app = createSyncApp(storage, undefined, { rateLimit: false });
 
     const generatedCodes = new Set<string>();
     const validCharRegex = /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{6}$/;
